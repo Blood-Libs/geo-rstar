@@ -1,0 +1,143 @@
+# `geo_rstar`
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/geo-rstar@v0.1.0 --name geo_rstar` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Pure-Blood (`v0.0.26`) 2D geospatial geometry library, spherical/WGS84 geodesic toolkit, GeoJSON (RFC 7946) + WKT codecs, and R\*-tree spatial index — inspired by [`georust/geo`](https://github.com/georust/geo) and [`georust/rstar`](https://github.com/georust/rstar).
+
+- **`caps: []` & `0 unsafe`:** 100% pure computation, zero host I/O, zero FFI, zero external dependencies beyond Blood's `std` (including `std.json` and `std.BinaryHeap`).
+- **Portable:** runs identically on Blood's BIR VM, native targets, and `wasm32-unknown-unknown`.
+
+## Installation
+
+Add via Blood package manager (local path or Git once published):
+
+```blood
+// package.blood
+Package {
+    name: "my_app"
+    deps: [
+        Dep { name: "geo_rstar", source: .Git { url: "https://github.com/blood-libs/geo-rstar.git", tag: "v0.1.0" } }
+    ]
+}
+```
+
+## Quick Examples
+
+### Geodesics (Haversine, Vincenty & Always-Convergent WGS84)
+
+```blood
+let sao_paulo = geo_rstar.Point.new(-46.633308, -23.550520)
+let rio = geo_rstar.Point.new(-43.172896, -22.906847)
+
+let hav_m = geo_rstar.haversine_distance(sao_paulo, rio)
+let inv = geo_rstar.geodesic_inverse(sao_paulo, rio)
+let roundtrip = geo_rstar.geodesic_direct(sao_paulo, inv.initial_bearing, inv.distance)
+```
+
+### Point-in-Polygon, Convex Hull & Simplification
+
+```blood
+let poly = geo_rstar.parse_wkt("POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 2 4, 4 4, 4 2, 2 2))")?
+match poly {
+    .Polygon(p) => {
+        let pos = geo_rstar.point_in_polygon_pos(geo_rstar.Point.new(3.0, 3.0), p) // .Outside (inside hole)
+        let area = geo_rstar.unsigned_area_polygon(p)                              // 84.0
+        let simplified = geo_rstar.simplify_rdp_polygon(p, 0.5)
+    },
+    _ => (),
+}
+```
+
+### R\*-tree Spatial Index (STR Bulk Load, Dynamic R\* Insert & Best-First k-NN)
+
+```blood
+let pts: Vec<geo_rstar.Point> = [
+    geo_rstar.Point.new(0.0, 0.0),
+    geo_rstar.Point.new(5.0, 5.0),
+    geo_rstar.Point.new(10.0, 2.0),
+]
+let tree = geo_rstar.RTree.bulk_load<geo_rstar.Point>(move pts)
+tree.insert(geo_rstar.Point.new(4.0, 4.5))
+
+let nearest_2 = tree.nearest_neighbors_k(geo_rstar.Coord.new(4.2, 4.6), 2)
+let in_box = tree.locate_in_envelope_intersecting(geo_rstar.Aabb.from_bounds(0.0, 0.0, 6.0, 6.0))
+```
+
+### GeoJSON (RFC 7946) & WKT Codecs
+
+```blood
+let gj = geo_rstar.parse_geojson(r#"{"type":"Feature","id":"sp","geometry":{"type":"Point","coordinates":[-46.63,-23.55]},"properties":{"name":"São Paulo"}}"#)?
+let serialized = geo_rstar.to_geojson(gj)
+let geom = geo_rstar.parse_wkt("MULTIPOLYGON (((0 0, 4 0, 4 4, 0 4, 0 0)))")?
+let wkt_out = geo_rstar.to_wkt(geom)
+```
+
+## Architecture & Module Map
+
+| File | Responsibility |
+|---|---|
+| `types.blood` | `Coord`, `Point`, `Line`, `LineString`, `Polygon` (exterior + holes), `MultiPoint`, `MultiLineString`, `MultiPolygon`, `Rect`, `Aabb`, `Geometry`, `GeometryCollection`, `bounding_rect`, OGC `validate()` |
+| `predicates.blood` | Exact Shewchuk adaptive-precision `orient2d` (`CounterClockwise` / `Clockwise` / `Collinear`) and `ring_winding_order` |
+| `euclidean.blood` | Overflow-safe Euclidean distances (`point`, `line`, `linestring`, `polygon`), lengths, and `closest_point` |
+| `geodesic.blood` | Haversine (distance, bearing, destination, intermediate, length), strict Vincenty (inverse/direct/length), and always-convergent Karney-style WGS84 geodesic solver (poles, antimeridian, near/exact antipodes) |
+| `area.blood` | Shifted Shoelace planar area, Chamberlain-Duquette spherical area, exact spherical excess area, and OGC dimensionality-weighted centroids |
+| `topology.blood` | Winding-number `point_in_polygon_pos` (exact boundary & holes), `contains`, `covers`, `intersects`, and Andrew's monotone-chain `convex_hull` |
+| `simplify.blood` | Ramer-Douglas-Peucker (`simplify_rdp_*`), Visvalingam-Whyatt (`simplify_vw_*`), and R\*-tree topology-preserving Visvalingam-Whyatt (`simplify_vw_preserve_*`) |
+| `affine.blood` | `AffineTransform` 2×3 matrix, `translate`, `scale`, `scale_around`, `rotate_deg`, `rotate_around_deg` |
+| `rtree.blood` | Arena-backed `RTree<T>`, `SpatialObject`, `PointDistance`, `GeomWithData<G, D>`, `CachedEnvelope<T>`, STR bulk loading, Beckmann R\*-tree insert/reinsert/split, removal, envelope/radius queries, and min-heap best-first k-NN |
+| `geojson.blood` | Full RFC 7946 parser & `std.json.Writer` serializer (`Geometry`, `Feature`, `FeatureCollection`, `id`, `properties`, `bbox`) |
+| `wkt.blood` | Recursive-descent OGC WKT parser & canonical formatter (`POINT`, `LINESTRING`, `POLYGON`, `MULTI*`, `GEOMETRYCOLLECTION`, `EMPTY`) |
+
+## Feature Coverage vs Upstream (`georust/geo` & `georust/rstar`)
+
+| Area | Feature | Status | Notes |
+|---|---|---|---|
+| **Primitives** | All 2D geometry types + `Rect` + `Aabb` + `GeometryCollection` | Implemented | Plus `Geometry.PointEmpty` for lossless WKT `POINT EMPTY` |
+| **Predicates** | Exact adaptive `orient2d` (Shewchuk) | Implemented | Uses `std.f64.fma` + IEEE-754 expansion arithmetic |
+| **Euclidean** | Point/Line/LineString/Polygon distance, length, `closest_point` | Implemented | Overflow-safe projection (passes `geo` #1606 at `1e307`) |
+| **Spherical** | Haversine distance, bearing, destination, slerp, length | Implemented | Default `MEAN_EARTH_RADIUS = 6_371_008.8 m` (GRS80 R1) |
+| **Ellipsoidal** | Strict Vincenty direct/inverse + Karney-style polar/antipodal WGS84 | Implemented | Converges across antimeridian, poles, and antipodes |
+| **Area / Centroid** | Shoelace planar, Chamberlain-Duquette, spherical excess, centroids | Implemented | Dimensionality precedence (2D > 1D > 0D), hole subtraction |
+| **Topology** | Winding-number `point_in_polygon`, `contains`, `covers`, `intersects`, `convex_hull` | Implemented | Concave polygons, holes, exact edge/vertex boundary |
+| **Simplification** | Douglas-Peucker, Visvalingam-Whyatt, topology-preserving VW | Implemented | Topology-preserving VW uses our own `RTree` |
+| **Affine** | `translate`, `scale`, `rotate`, general 2×3 `AffineTransform` | Implemented | Across all `Geometry` variants |
+| **R\*-tree** | STR bulk load, R\* insert/reinsert/split, remove, envelope/radius, best-first k-NN | Implemented | Min-heap (`std.BinaryHeap<std.Reverse<_>>`), minimax 1-NN pruning |
+| **Codecs** | GeoJSON (RFC 7946) + WKT (OGC SFA 1.2) | Implemented | Pure `std.json` + zero-alloc WKT byte lexer |
+| **Phase 2 / Not Included** | Full DE-9IM `Relate`, boolean polygon clipping (`BooleanOps`), Delaunay/Voronoi, PROJ CRS transforms, N-dimensional (>2D) R\*-tree | Out of scope | Documented for future extension; R\*-tree is specialized to 2D `f64` |
+
+## Testing & Verification
+
+Isolate the Blood store and package cache outside the package directory and run:
+
+```sh
+blood check
+blood test --engine vm
+blood lint
+```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `georust/geo` 0.34.0 + `georust/rstar` 0.14.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`18269501684986241359`), ABBA interleaving, and `5×` liveness gates. Full harness and all 14 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** STR bulk-load a 3,000-point R*-tree, run 400 envelope queries + 150 kNN (`k=8`) queries, 500×40 polygon `contains`, `convex_hull`, Douglas-Peucker `simplify`, signed area, and 600 WGS84 Haversine distances.
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 3.015 ms/call | 1.404 ms/call | Rust 2.15× faster |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2700 KiB | 3236 KiB | -17% |
+| **Native ELF binary** (stripped release) | 192.9 KiB | 344.9 KiB | -44% |
+| **Release build time** (cold) | 3.7s | 10.9s | 2.9× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 3.231 ms/call | 2.361 ms/call | Rust 1.37× faster |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 53.4 KiB / **21.8 KiB** | 72.1 KiB / 29.6 KiB | -26% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 34.8 KiB / **17.1 KiB** | 61.7 KiB / 27.9 KiB | -39% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0` (1.34s) | — | 0 failed, 0 refused |
+
+> **Honest note:** Rust leads 2.15× natively and 1.37× in WASM32. Blood ships a 44% smaller native binary, 17% lower RSS, and a tiny `17.1 KiB` gzipped WASM (`wasm-opt -Oz`, 39% smaller than Rust).
+<!-- blood-libs:benchmarks:end -->
+
+## License & Credits
+
+Licensed under the [MIT License](LICENSE). See [NOTICE.md](NOTICE.md) for upstream credits (`georust/geo` and `georust/rstar`) and algorithmic references.

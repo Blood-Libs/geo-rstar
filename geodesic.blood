@@ -1,0 +1,704 @@
+/// Spherical (Haversine) and WGS84 ellipsoidal (Vincenty & Karney-style geodesic)
+/// distance, destination, initial/final azimuth (bearing), interpolation, and length algorithms.
+///
+/// Convention matching `georust/geo` and RFC 7946: `Point.x` = longitude in degrees (`[-180, 180]`),
+/// `Point.y` = latitude in degrees (`[-90, 90]`). Distances are in meters; bearings/azimuths are
+/// in degrees clockwise from true North in `[0.0, 360.0)`.
+namespace geo_rstar
+
+/// IUGG / GRS80 mean Earth radius `R1` in meters (matching `georust/geo::Haversine`).
+pub const MEAN_EARTH_RADIUS: f64 = 6_371_008.8
+
+/// WGS84 equatorial semi-major axis `a` in meters.
+pub const WGS84_A: f64 = 6_378_137.0
+
+/// WGS84 flattening `f = 1 / 298.257223563`.
+pub const WGS84_F: f64 = 1.0 / 298.257_223_563
+
+/// WGS84 polar semi-minor axis `b = a * (1 - f)` in meters.
+pub const WGS84_B: f64 = WGS84_A * (1.0 - WGS84_F)
+
+/// Reference ellipsoid defined by equatorial radius `a` (meters) and flattening `f`.
+@derive(Copy, Eq, Show)
+pub struct Ellipsoid {
+    pub a: f64
+    pub f: f64
+}
+
+/// Returns the standard WGS84 reference ellipsoid.
+@inline
+pub fn Ellipsoid.wgs84() -> Ellipsoid {
+    Ellipsoid { a: WGS84_A, f: WGS84_F }
+}
+
+/// Returns the polar semi-minor axis `b = a * (1 - f)`.
+@inline
+pub fn Ellipsoid.b(e: Ellipsoid) -> f64 {
+    e.a * (1.0 - e.f)
+}
+
+/// Failure modes for strict Vincenty geodesic computations.
+@derive(Copy, Eq, Show)
+pub enum GeodesicError {
+    /// Strict Vincenty iteration failed to converge (e.g., antipodal or nearly antipodal points).
+    FailedToConverge
+    /// Input latitude/longitude is non-finite or latitude exceeds `[-90, 90]`.
+    InvalidCoordinate
+}
+
+/// Result of solving the geodesic inverse problem between two points on an ellipsoid.
+@derive(Copy, Eq, Show)
+pub struct GeodesicInverseResult {
+    /// Shortest geodesic surface distance in meters.
+    pub distance: f64
+    /// Forward azimuth at the origin in degrees `[0, 360)` (0 = N, 90 = E, 180 = S, 270 = W).
+    pub initial_bearing: f64
+    /// Forward azimuth at the destination in degrees `[0, 360)`.
+    pub final_bearing: f64
+}
+
+/// Result of solving the geodesic direct problem from an origin, bearing, and distance.
+@derive(Copy, Eq, Show)
+pub struct GeodesicDirectResult {
+    /// Destination point `(longitude, latitude)` in degrees.
+    pub destination: Point
+    /// Forward azimuth upon arrival at `destination` in degrees `[0, 360)`.
+    pub final_bearing: f64
+}
+
+/// Converts degrees to radians.
+@inline
+pub fn deg_to_rad(deg: f64) -> f64 {
+    deg * (std.f64.PI / 180.0)
+}
+
+/// Converts radians to degrees.
+@inline
+pub fn rad_to_deg(rad: f64) -> f64 {
+    rad * (180.0 / std.f64.PI)
+}
+
+/// Normalizes a longitude in degrees into `(-180.0, 180.0]` (preserving `-180.0` only when exact).
+pub fn normalize_longitude(lon: f64) -> f64 {
+    let r = (lon + 180.0).rem_euclid(360.0) - 180.0
+    if r == -180.0 && lon > 0.0 { 180.0 } else { r }
+}
+
+/// Normalizes an azimuth/bearing in degrees into `[0.0, 360.0)`.
+@inline
+pub fn normalize_bearing(deg: f64) -> f64 {
+    let b = deg.rem_euclid(360.0)
+    if b >= 360.0 || b == -0.0 { 0.0 } else { b }
+}
+
+/// Normalizes a longitude difference in degrees into `[-180.0, 180.0]`.
+@inline
+priv fn delta_lon_deg(lon1: f64, lon2: f64) -> f64 {
+    let d = (lon2 - lon1 + 180.0).rem_euclid(360.0) - 180.0
+    if d == -180.0 && (lon2 - lon1) > 0.0 { 180.0 } else { d }
+}
+
+// -----------------------------------------------------------------------------
+// Haversine (Spherical)
+// -----------------------------------------------------------------------------
+
+/// Spherical great-circle distance in meters using the Haversine formula with a custom `radius`.
+pub fn haversine_distance_with_radius(origin: Point, dest: Point, radius: f64) -> f64 {
+    let phi1 = deg_to_rad(origin.y)
+    let phi2 = deg_to_rad(dest.y)
+    let dphi = deg_to_rad(dest.y - origin.y)
+    let dlam = deg_to_rad(delta_lon_deg(origin.x, dest.x))
+    let s_dphi = (0.5 * dphi).sin()
+    let s_dlam = (0.5 * dlam).sin()
+    let a = s_dphi * s_dphi + phi1.cos() * phi2.cos() * s_dlam * s_dlam
+    let a_clamped = a.min(1.0).max(0.0)
+    2.0 * radius * a_clamped.sqrt().asin()
+}
+
+/// Spherical great-circle distance in meters using the IUGG/GRS80 mean Earth radius (`6_371_008.8 m`).
+@inline
+pub fn haversine_distance(origin: Point, dest: Point) -> f64 {
+    haversine_distance_with_radius(origin, dest, MEAN_EARTH_RADIUS)
+}
+
+/// Initial great-circle bearing from `origin` to `dest` in degrees `[0, 360)`.
+pub fn haversine_bearing(origin: Point, dest: Point) -> f64 {
+    let lon1 = deg_to_rad(origin.x)
+    let lat1 = deg_to_rad(origin.y)
+    let lon2 = deg_to_rad(dest.x)
+    let lat2 = deg_to_rad(dest.y)
+    let dlon = lon2 - lon1
+    let y = lat2.cos() * dlon.sin()
+    let x = lat1.cos() * lat2.sin() - lat1.sin() * lat2.cos() * dlon.cos()
+    normalize_bearing(rad_to_deg(y.atan2(x)))
+}
+
+/// Destination point on a sphere of `radius` meters after travelling `meters` from `origin` along `bearing_deg`.
+pub fn haversine_destination_with_radius(
+    origin: Point,
+    bearing_deg: f64,
+    meters: f64,
+    radius: f64,
+) -> Point {
+    let lon1 = deg_to_rad(origin.x)
+    let lat1 = deg_to_rad(origin.y)
+    let brg = deg_to_rad(bearing_deg)
+    let rad = meters / radius
+    let (sin_lat1, cos_lat1) = lat1.sin_cos()
+    let (sin_rad, cos_rad) = rad.sin_cos()
+    let (sin_brg, cos_brg) = brg.sin_cos()
+    let sin_lat2 = (sin_lat1 * cos_rad + cos_lat1 * sin_rad * cos_brg).clamp(-1.0, 1.0)
+    let lat2 = sin_lat2.asin()
+    let lon2 = lon1 + (sin_brg * sin_rad * cos_lat1).atan2(cos_rad - sin_lat1 * sin_lat2)
+    Point { x: normalize_longitude(rad_to_deg(lon2)), y: rad_to_deg(lat2) }
+}
+
+/// Destination point on the mean-radius spherical Earth after travelling `meters` from `origin` along `bearing_deg`.
+@inline
+pub fn haversine_destination(origin: Point, bearing_deg: f64, meters: f64) -> Point {
+    haversine_destination_with_radius(origin, bearing_deg, meters, MEAN_EARTH_RADIUS)
+}
+
+/// Interpolates a point along the great-circle arc from `start` to `end` at `ratio` in `[0, 1]`.
+pub fn haversine_intermediate(start: Point, end: Point, ratio: f64) -> Point {
+    if start == end || ratio == 0.0 { return start }
+    if ratio == 1.0 { return end }
+    let lat1 = deg_to_rad(start.y)
+    let lon1 = deg_to_rad(start.x)
+    let lat2 = deg_to_rad(end.y)
+    let lon2 = deg_to_rad(end.x)
+    let (sin_lat1, cos_lat1) = lat1.sin_cos()
+    let (sin_lat2, cos_lat2) = lat2.sin_cos()
+    let (sin_lon1, cos_lon1) = lon1.sin_cos()
+    let (sin_lon2, cos_lon2) = lon2.sin_cos()
+    let s1 = (0.5 * (lat1 - lat2)).sin()
+    let s2 = (0.5 * (lon1 - lon2)).sin()
+    let k = (s1 * s1 + cos_lat1 * cos_lat2 * s2 * s2).min(1.0).sqrt()
+    let d = 2.0 * k.asin()
+    let sin_d = d.sin()
+    if sin_d.abs() < 1.0e-15 { return start }
+    let a = ((1.0 - ratio) * d).sin() / sin_d
+    let b = (ratio * d).sin() / sin_d
+    let x = a * cos_lat1 * cos_lon1 + b * cos_lat2 * cos_lon2
+    let y = a * cos_lat1 * sin_lon1 + b * cos_lat2 * sin_lon2
+    let z = a * sin_lat1 + b * sin_lat2
+    let lat = z.atan2(x.hypot(y))
+    let lon = y.atan2(x)
+    Point { x: normalize_longitude(rad_to_deg(lon)), y: rad_to_deg(lat) }
+}
+
+/// Spherical great-circle length of a `LineString` in meters.
+pub fn haversine_length(ls: LineString) -> f64 {
+    let n = ls.coords.len()
+    if n < 2 { return 0.0 }
+    let total = 0.0
+    for i in 0..(n - 1) {
+        total += haversine_distance(ls.coords[i].to_point(), ls.coords[i + 1].to_point())
+    }
+    total
+}
+
+// -----------------------------------------------------------------------------
+// Vincenty (WGS84 Ellipsoid — Direct & Inverse)
+// -----------------------------------------------------------------------------
+
+/// Computes Vincenty's `A` and `B` series coefficients from `u_sq = cos^2(alpha) * (a^2 - b^2) / b^2`.
+@inline
+priv fn vincenty_ab(u_sq: f64) -> (f64, f64) {
+    let cap_a = 1.0 + u_sq / 16384.0 * (4096.0 + u_sq * (-768.0 + u_sq * (320.0 - 175.0 * u_sq)))
+    let cap_b = u_sq / 1024.0 * (256.0 + u_sq * (-128.0 + u_sq * (74.0 - 47.0 * u_sq)))
+    (cap_a, cap_b)
+}
+
+/// Computes `delta_sigma` in Vincenty's equations given `cap_b`, `sin_sigma`, `cos_sigma`, `cos_2sigma_m`.
+@inline
+priv fn vincenty_delta_sigma(
+    cap_b: f64,
+    sin_sigma: f64,
+    cos_sigma: f64,
+    cos_2sigma_m: f64,
+) -> f64 {
+    let c2m2 = cos_2sigma_m * cos_2sigma_m
+    cap_b * sin_sigma * (
+        cos_2sigma_m
+        + 0.25 * cap_b * (
+            cos_sigma * (-1.0 + 2.0 * c2m2)
+            - (cap_b / 6.0) * cos_2sigma_m * (-3.0 + 4.0 * sin_sigma * sin_sigma) * (-3.0 + 4.0 * c2m2)
+        )
+    )
+}
+
+/// Strict Vincenty inverse solver on an arbitrary `Ellipsoid`.
+/// Returns distance (meters), initial bearing, and final bearing; fails with
+/// `GeodesicError.FailedToConverge` on antipodal / non-converging pairs.
+pub fn vincenty_inverse_on(
+    p1: Point,
+    p2: Point,
+    ell: Ellipsoid,
+) -> GeodesicInverseResult fails { GeodesicError } {
+    if !p1.is_finite() || !p2.is_finite() || p1.y.abs() > 90.0 || p2.y.abs() > 90.0 {
+        fail .InvalidCoordinate
+    }
+    let a = ell.a
+    let f = ell.f
+    let b = ell.b()
+
+    let dlon_deg = delta_lon_deg(p1.x, p2.x)
+    if dlon_deg == 0.0 && p1.y == p2.y {
+        return GeodesicInverseResult { distance: 0.0, initial_bearing: 0.0, final_bearing: 0.0 }
+    }
+
+    let big_l = deg_to_rad(dlon_deg)
+    let u1 = ((1.0 - f) * deg_to_rad(p1.y).tan()).atan()
+    let u2 = ((1.0 - f) * deg_to_rad(p2.y).tan()).atan()
+    let (sin_u1, cos_u1) = u1.sin_cos()
+    let (sin_u2, cos_u2) = u2.sin_cos()
+
+    let lambda = big_l
+    let sin_sigma = 0.0
+    let cos_sigma = 0.0
+    let sigma = 0.0
+    let cos_sq_alpha = 0.0
+    let cos_2sigma_m = 0.0
+    let converged: bool = for _: u64 in 0..200 {
+        let (sin_lam, cos_lam) = lambda.sin_cos()
+        let t1 = cos_u2 * sin_lam
+        let t2 = cos_u1 * sin_u2 - sin_u1 * cos_u2 * cos_lam
+        sin_sigma = (t1 * t1 + t2 * t2).sqrt()
+        if sin_sigma == 0.0 {
+            if (p1.y - p2.y).abs() == 0.0 && dlon_deg == 0.0 {
+                return GeodesicInverseResult { distance: 0.0, initial_bearing: 0.0, final_bearing: 0.0 }
+            }
+            fail .FailedToConverge
+        }
+        cos_sigma = sin_u1 * sin_u2 + cos_u1 * cos_u2 * cos_lam
+        sigma = sin_sigma.atan2(cos_sigma)
+        let sin_alpha = cos_u1 * cos_u2 * sin_lam / sin_sigma
+        cos_sq_alpha = 1.0 - sin_alpha * sin_alpha
+        cos_2sigma_m = if cos_sq_alpha == 0.0 {
+            0.0
+        } else {
+            cos_sigma - 2.0 * sin_u1 * sin_u2 / cos_sq_alpha
+        }
+        let cap_c = (f / 16.0) * cos_sq_alpha * (4.0 + f * (4.0 - 3.0 * cos_sq_alpha))
+        let prev_lambda = lambda
+        lambda = big_l + (1.0 - cap_c) * f * sin_alpha * (
+            sigma + cap_c * sin_sigma * (
+                cos_2sigma_m + cap_c * cos_sigma * (-1.0 + 2.0 * cos_2sigma_m * cos_2sigma_m)
+            )
+        )
+        if (lambda - prev_lambda).abs() <= 1.0e-12 {
+            break true
+        }
+    } else {
+        false
+    }
+
+    if !converged {
+        fail .FailedToConverge
+    }
+
+    let u_sq = cos_sq_alpha * (a * a - b * b) / (b * b)
+    let (cap_a, cap_b) = vincenty_ab(u_sq)
+    let delta_sigma = vincenty_delta_sigma(cap_b, sin_sigma, cos_sigma, cos_2sigma_m)
+    let s = b * cap_a * (sigma - delta_sigma)
+
+    let (sin_lam, cos_lam) = lambda.sin_cos()
+    let alpha1 = (cos_u2 * sin_lam).atan2(cos_u1 * sin_u2 - sin_u1 * cos_u2 * cos_lam)
+    let alpha2 = (cos_u1 * sin_lam).atan2(-sin_u1 * cos_u2 + cos_u1 * sin_u2 * cos_lam)
+
+    GeodesicInverseResult {
+        distance: s,
+        initial_bearing: normalize_bearing(rad_to_deg(alpha1)),
+        final_bearing: normalize_bearing(rad_to_deg(alpha2)),
+    }
+}
+
+/// Strict Vincenty inverse solver on WGS84.
+@inline
+pub fn vincenty_inverse(p1: Point, p2: Point) -> GeodesicInverseResult fails { GeodesicError } {
+    vincenty_inverse_on(p1, p2, Ellipsoid.wgs84())?
+}
+
+/// Strict Vincenty distance in meters on WGS84.
+@inline
+pub fn vincenty_distance(p1: Point, p2: Point) -> f64 fails { GeodesicError } {
+    let res = vincenty_inverse_on(p1, p2, Ellipsoid.wgs84())?
+    res.distance
+}
+
+/// Vincenty direct solver on an arbitrary `Ellipsoid`: given `origin`, initial bearing (`deg`),
+/// and `distance_m` (meters), returns destination point and final forward bearing.
+pub fn vincenty_direct_on(
+    origin: Point,
+    initial_bearing_deg: f64,
+    distance_m: f64,
+    ell: Ellipsoid,
+) -> GeodesicDirectResult {
+    let brg = initial_bearing_deg
+    let dist = distance_m
+    if dist < 0.0 {
+        dist = -dist
+        brg += 180.0
+    }
+    if dist == 0.0 {
+        return GeodesicDirectResult {
+            destination: Point { x: normalize_longitude(origin.x), y: origin.y },
+            final_bearing: normalize_bearing(brg),
+        }
+    }
+
+    let a = ell.a
+    let f = ell.f
+    let b = ell.b()
+
+    let phi1 = deg_to_rad(origin.y)
+    let lam1 = deg_to_rad(origin.x)
+    let alpha1 = deg_to_rad(brg)
+    let (sin_alpha1, cos_alpha1) = alpha1.sin_cos()
+
+    let tan_u1 = (1.0 - f) * phi1.tan()
+    let cos_u1 = 1.0 / (1.0 + tan_u1 * tan_u1).sqrt()
+    let sin_u1 = if phi1.abs() >= std.f64.HALF_PI - 1.0e-15 {
+        if phi1 >= 0.0 { 1.0 } else { -1.0 }
+    } else {
+        tan_u1 * cos_u1
+    }
+    let cos_u1_safe = if phi1.abs() >= std.f64.HALF_PI - 1.0e-15 { 0.0 } else { cos_u1 }
+
+    let sigma1 = sin_u1.atan2(cos_u1_safe * cos_alpha1)
+    let sin_alpha = cos_u1_safe * sin_alpha1
+    let cos_sq_alpha = 1.0 - sin_alpha * sin_alpha
+    let u_sq = cos_sq_alpha * (a * a - b * b) / (b * b)
+    let (cap_a, cap_b) = vincenty_ab(u_sq)
+
+    let sigma = dist / (b * cap_a)
+    let sin_sigma = 0.0
+    let cos_sigma = 0.0
+    let cos_2sigma_m = 0.0
+    for _: u64 in 0..100 {
+        cos_2sigma_m = (2.0 * sigma1 + sigma).cos()
+        let (ss, cs) = sigma.sin_cos()
+        sin_sigma = ss
+        cos_sigma = cs
+        let delta_sigma = vincenty_delta_sigma(cap_b, sin_sigma, cos_sigma, cos_2sigma_m)
+        let next_sigma = dist / (b * cap_a) + delta_sigma
+        if (next_sigma - sigma).abs() <= 1.0e-13 {
+            sigma = next_sigma
+            break
+        }
+        sigma = next_sigma
+    }
+    let (ss_f, cs_f) = sigma.sin_cos()
+    sin_sigma = ss_f
+    cos_sigma = cs_f
+    cos_2sigma_m = (2.0 * sigma1 + sigma).cos()
+
+    let tmp = sin_u1 * sin_sigma - cos_u1_safe * cos_sigma * cos_alpha1
+    let phi2 = (sin_u1 * cos_sigma + cos_u1_safe * sin_sigma * cos_alpha1)
+        .atan2((1.0 - f) * sin_alpha.hypot(tmp))
+    let lam = (sin_sigma * sin_alpha1).atan2(cos_u1_safe * cos_sigma - sin_u1 * sin_sigma * cos_alpha1)
+    let cap_c = (f / 16.0) * cos_sq_alpha * (4.0 + f * (4.0 - 3.0 * cos_sq_alpha))
+    let big_l = lam - (1.0 - cap_c) * f * sin_alpha * (
+        sigma + cap_c * sin_sigma * (
+            cos_2sigma_m + cap_c * cos_sigma * (-1.0 + 2.0 * cos_2sigma_m * cos_2sigma_m)
+        )
+    )
+    let lon2 = normalize_longitude(rad_to_deg(lam1 + big_l))
+    let alpha2 = sin_alpha.atan2(-tmp)
+
+    GeodesicDirectResult {
+        destination: Point { x: lon2, y: rad_to_deg(phi2) },
+        final_bearing: normalize_bearing(rad_to_deg(alpha2)),
+    }
+}
+
+/// Vincenty direct solver on WGS84.
+@inline
+pub fn vincenty_direct(origin: Point, initial_bearing_deg: f64, distance_m: f64) -> GeodesicDirectResult {
+    vincenty_direct_on(origin, initial_bearing_deg, distance_m, Ellipsoid.wgs84())
+}
+
+/// Vincenty destination point on WGS84.
+@inline
+pub fn vincenty_destination(origin: Point, initial_bearing_deg: f64, distance_m: f64) -> Point {
+    vincenty_direct(origin, initial_bearing_deg, distance_m).destination
+}
+
+/// Total WGS84 Vincenty length of a `LineString` in meters.
+pub fn vincenty_length(ls: LineString) -> f64 fails { GeodesicError } {
+    let n = ls.coords.len()
+    if n < 2 { return 0.0 }
+    let total = 0.0
+    for i in 0..(n - 1) {
+        total += vincenty_distance(ls.coords[i].to_point(), ls.coords[i + 1].to_point())?
+    }
+    total
+}
+
+// -----------------------------------------------------------------------------
+// Complete Always-Convergent WGS84 Geodesic (Karney-style polar & antipodal solver)
+// -----------------------------------------------------------------------------
+
+/// Exact meridional arc length from equator (`0`) to geodetic latitude `phi` (radians) on `ell`
+/// via 8-point Gauss-Legendre quadrature (exact to < 1e-11 m on WGS84).
+priv fn meridian_arc_from_equator(phi: f64, ell: Ellipsoid) -> f64 {
+    if phi == 0.0 { return 0.0 }
+    let e2 = ell.f * (2.0 - ell.f)
+    let scale = ell.a * (1.0 - e2)
+    // 8-point Gauss-Legendre nodes and weights on `[-1, 1]`.
+    let nodes: [f64; 8] = [
+        -0.960_289_856_497_536_3,
+        -0.796_666_477_413_626_7,
+        -0.525_532_409_916_329_0,
+        -0.183_434_642_495_649_8,
+        0.183_434_642_495_649_8,
+        0.525_532_409_916_329_0,
+        0.796_666_477_413_626_7,
+        0.960_289_856_497_536_3,
+    ]
+    let weights: [f64; 8] = [
+        0.101_228_536_290_376_26,
+        0.222_381_034_453_374_48,
+        0.313_706_645_877_887_3,
+        0.362_683_783_378_361_98,
+        0.362_683_783_378_361_98,
+        0.313_706_645_877_887_3,
+        0.222_381_034_453_374_48,
+        0.101_228_536_290_376_26,
+    ]
+    let half = 0.5 * phi
+    let acc = 0.0
+    for i in 0..8 {
+        let t = half * (nodes[i] + 1.0)
+        let s = t.sin()
+        let denom = 1.0 - e2 * s * s
+        acc += weights[i] / (denom * denom.sqrt())
+    }
+    scale * half * acc
+}
+
+/// Evaluates longitude span `lambda12`, arc distance `s12`, and final azimuth `alpha2`
+/// for the long/antipodal branch (`alpha1` in `[0, pi/2]`) given canonical reduced latitudes
+/// `beta1 <= 0` and `beta1 <= beta2 <= -beta1`.
+priv fn antipodal_branch_eval(
+    sin_u1: f64,
+    cos_u1: f64,
+    sin_u2: f64,
+    cos_u2: f64,
+    alpha1: f64,
+    ell: Ellipsoid,
+) -> (f64, f64, f64) {
+    let a = ell.a
+    let f = ell.f
+    let b = ell.b()
+    let (sin_a1, cos_a1) = alpha1.sin_cos()
+    let sin_alpha0 = cos_u1 * sin_a1
+    let cos_alpha0 = cos_a1.hypot(sin_u1 * sin_a1)
+    let cos_sq_alpha0 = cos_alpha0 * cos_alpha0
+
+    let ssig1 = sin_u1
+    let csig1 = cos_u1 * cos_a1
+    let r1 = ssig1.hypot(csig1)
+    let sn1 = if r1 > 0.0 { ssig1 / r1 } else { 0.0 }
+    let cn1 = if r1 > 0.0 { csig1 / r1 } else { 1.0 }
+
+    let sin_a2 = if cos_u2 > 0.0 { (sin_alpha0 / cos_u2).clamp(-1.0, 1.0) } else { 0.0 }
+    let cos_a2 = -((1.0 - sin_a2 * sin_a2).max(0.0).sqrt())
+    let ssig2 = sin_u2
+    let csig2 = cos_u2 * cos_a2
+    let r2 = ssig2.hypot(csig2)
+    let sn2 = if r2 > 0.0 { ssig2 / r2 } else { 0.0 }
+    let cn2 = if r2 > 0.0 { csig2 / r2 } else { -1.0 }
+
+    let sin_sigma = cn1 * sn2 - sn1 * cn2
+    let cos_sigma = cn1 * cn2 + sn1 * sn2
+    let sigma = sin_sigma.atan2(cos_sigma)
+    if sigma < 0.0 { sigma += std.f64.TAU }
+
+    let omega1 = (sin_alpha0 * sn1).atan2(cn1)
+    let omega2 = (sin_alpha0 * sn2).atan2(cn2)
+    let omega12 = omega2 - omega1
+    if omega12 < 0.0 { omega12 += std.f64.TAU }
+
+    let cos_2sigma_m = if cos_sq_alpha0 == 0.0 {
+        0.0
+    } else {
+        cos_sigma - 2.0 * sin_u1 * sin_u2 / cos_sq_alpha0
+    }
+    let cap_c = (f / 16.0) * cos_sq_alpha0 * (4.0 + f * (4.0 - 3.0 * cos_sq_alpha0))
+    let lambda12 = omega12 - (1.0 - cap_c) * f * sin_alpha0 * (
+        sigma + cap_c * sin_sigma * (
+            cos_2sigma_m + cap_c * cos_sigma * (-1.0 + 2.0 * cos_2sigma_m * cos_2sigma_m)
+        )
+    )
+
+    let u_sq = cos_sq_alpha0 * (a * a - b * b) / (b * b)
+    let (cap_a, cap_b) = vincenty_ab(u_sq)
+    let delta_sigma = vincenty_delta_sigma(cap_b, sin_sigma, cos_sigma, cos_2sigma_m)
+    let dist = b * cap_a * (sigma - delta_sigma)
+    let alpha2 = sin_a2.atan2(cos_a2)
+    (lambda12, dist, alpha2)
+}
+
+/// Complete always-convergent geodesic inverse solver on `ell` (Karney-style handling of
+/// poles, meridians, antimeridian, and near/exact antipodal pairs).
+pub fn geodesic_inverse_on(p1: Point, p2: Point, ell: Ellipsoid) -> GeodesicInverseResult {
+    // Fast path: try strict Vincenty when neither point is at a pole and not antipodal.
+    let lat1 = p1.y
+    let lat2 = p2.y
+    let dlon = delta_lon_deg(p1.x, p2.x)
+
+    if dlon == 0.0 && lat1 == lat2 {
+        return GeodesicInverseResult { distance: 0.0, initial_bearing: 0.0, final_bearing: 0.0 }
+    }
+
+    // Exact polar or same-meridian shortcut.
+    if dlon == 0.0 || lat1.abs() >= 90.0 - 1.0e-12 || lat2.abs() >= 90.0 - 1.0e-12 {
+        let m1 = meridian_arc_from_equator(deg_to_rad(lat1), ell)
+        let m2 = meridian_arc_from_equator(deg_to_rad(lat2), ell)
+        let dist = (m2 - m1).abs()
+        let (a1, a2): (f64, f64) = if lat1 >= 90.0 - 1.0e-12 {
+            // Leaving North Pole along meridian `p2.x`: initial bearing 180°, arriving south 180°.
+            (180.0, 180.0)
+        } else if lat1 <= -90.0 + 1.0e-12 {
+            // Leaving South Pole along meridian `p2.x`: initial bearing 0°, arriving north 0°.
+            (0.0, 0.0)
+        } else if lat2 >= 90.0 - 1.0e-12 {
+            (0.0, 0.0)
+        } else if lat2 <= -90.0 + 1.0e-12 {
+            (180.0, 180.0)
+        } else if lat2 >= lat1 {
+            (0.0, 0.0)
+        } else {
+            (180.0, 180.0)
+        }
+        return GeodesicInverseResult { distance: dist, initial_bearing: a1, final_bearing: a2 }
+    }
+
+    // Try standard Vincenty first (sub-millimeter exact for all non-antipodal pairs).
+    let maybe_v = (try { vincenty_inverse_on(p1, p2, ell)? }).ok()
+    if maybe_v is .Some(res) {
+        return res
+    }
+
+    // Near-antipodal / exact-antipodal fallback via canonical symmetry + bracketed root search.
+    // Canonicalize so `c_lat1 >= |c_lat2|` (`c_lat1 >= 0`, `c_lat1 + c_lat2 >= 0`) and `c_dlon >= 0`:
+    // the over-North-pole branch (`alpha1 in [0, pi/2]`) then ALWAYS has `sigma12 <= pi` (shortest).
+    let swapped = lat1.abs() < lat2.abs()
+    let c_lat1 = if swapped { lat2 } else { lat1 }
+    let c_lat2 = if swapped { lat1 } else { lat2 }
+    let c_dlon = if swapped { -dlon } else { dlon }
+
+    let flip_lat = c_lat1 < 0.0
+    if flip_lat {
+        c_lat1 = -c_lat1
+        c_lat2 = -c_lat2
+    }
+    let flip_lon = c_dlon < 0.0
+    if flip_lon {
+        c_dlon = -c_dlon
+    }
+
+    let big_l = deg_to_rad(c_dlon)
+    let u1 = ((1.0 - ell.f) * deg_to_rad(c_lat1).tan()).atan()
+    let u2 = ((1.0 - ell.f) * deg_to_rad(c_lat2).tan()).atan()
+    let (sin_u1, cos_u1) = u1.sin_cos()
+    let (sin_u2, cos_u2) = u2.sin_cos()
+
+    // Exact meridional/over-pole solution when `L == pi` and `lat1 == -lat2` (or `c_dlon == 180`).
+    let best_alpha1 = 0.0
+    let (_, best_dist, best_alpha2) = antipodal_branch_eval(sin_u1, cos_u1, sin_u2, cos_u2, 0.0, ell)
+    if (std.f64.PI - big_l).abs() > 1.0e-15 {
+        // Bracket `alpha1` in `[0, pi/2]` where `lambda12(alpha1)` decreases from `pi` as `alpha1` grows.
+        let lo = 0.0
+        let hi = std.f64.HALF_PI
+        for _: u64 in 0..80 {
+            let mid = 0.5 * (lo + hi)
+            let (lam_mid, _, _) = antipodal_branch_eval(sin_u1, cos_u1, sin_u2, cos_u2, mid, ell)
+            if lam_mid > big_l {
+                lo = mid
+            } else {
+                hi = mid
+            }
+            if (hi - lo) <= 1.0e-14 { break }
+        }
+        best_alpha1 = 0.5 * (lo + hi)
+        let (_, d_found, a2_found) = antipodal_branch_eval(sin_u1, cos_u1, sin_u2, cos_u2, best_alpha1, ell)
+        best_dist = d_found
+        best_alpha2 = a2_found
+    }
+
+    // Undo canonical reflections to recover original azimuths.
+    let az1 = rad_to_deg(best_alpha1)
+    let az2 = rad_to_deg(best_alpha2)
+    if flip_lon {
+        az1 = -az1
+        az2 = -az2
+    }
+    if flip_lat {
+        az1 = 180.0 - az1
+        az2 = 180.0 - az2
+    }
+    if swapped {
+        let orig_az1 = normalize_bearing(az2 + 180.0)
+        let orig_az2 = normalize_bearing(az1 + 180.0)
+        return GeodesicInverseResult {
+            distance: best_dist,
+            initial_bearing: orig_az1,
+            final_bearing: orig_az2,
+        }
+    }
+    GeodesicInverseResult {
+        distance: best_dist,
+        initial_bearing: normalize_bearing(az1),
+        final_bearing: normalize_bearing(az2),
+    }
+}
+
+/// Complete always-convergent WGS84 geodesic inverse (distance + initial & final azimuths).
+@inline
+pub fn geodesic_inverse(p1: Point, p2: Point) -> GeodesicInverseResult {
+    geodesic_inverse_on(p1, p2, Ellipsoid.wgs84())
+}
+
+/// Always-convergent WGS84 geodesic distance in meters.
+@inline
+pub fn geodesic_distance(p1: Point, p2: Point) -> f64 {
+    geodesic_inverse(p1, p2).distance
+}
+
+/// Initial WGS84 geodesic bearing in degrees `[0, 360)`.
+@inline
+pub fn geodesic_bearing(origin: Point, dest: Point) -> f64 {
+    geodesic_inverse(origin, dest).initial_bearing
+}
+
+/// Final WGS84 geodesic bearing upon arrival at `dest` in degrees `[0, 360)`.
+@inline
+pub fn geodesic_final_bearing(origin: Point, dest: Point) -> f64 {
+    geodesic_inverse(origin, dest).final_bearing
+}
+
+/// WGS84 geodesic direct problem: destination point and final bearing.
+@inline
+pub fn geodesic_direct(origin: Point, bearing_deg: f64, distance_m: f64) -> GeodesicDirectResult {
+    vincenty_direct(origin, bearing_deg, distance_m)
+}
+
+/// WGS84 geodesic destination point.
+@inline
+pub fn geodesic_destination(origin: Point, bearing_deg: f64, distance_m: f64) -> Point {
+    vincenty_direct(origin, bearing_deg, distance_m).destination
+}
+
+/// Always-convergent WGS84 geodesic length of a `LineString` in meters.
+pub fn geodesic_length(ls: LineString) -> f64 {
+    let n = ls.coords.len()
+    if n < 2 { return 0.0 }
+    let total = 0.0
+    for i in 0..(n - 1) {
+        total += geodesic_distance(ls.coords[i].to_point(), ls.coords[i + 1].to_point())
+    }
+    total
+}

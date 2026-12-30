@@ -1,0 +1,342 @@
+/// Euclidean 2D distances, lengths, and closest-point queries.
+namespace geo_rstar
+
+/// Result of a closest-point query against a geometry.
+@derive(Copy, Eq, Show)
+pub enum Closest {
+    /// The query point lies on or inside the geometry; the returned point is the intersection.
+    Intersection(Point)
+    /// Unique closest point on the geometry boundary or interior.
+    SinglePoint(Point)
+    /// Geometry is empty or closest point cannot be uniquely determined.
+    Indeterminate
+}
+
+/// Squared Euclidean distance between two coordinates.
+@inline
+pub fn euclidean_distance_sq_coord(a: Coord, b: Coord) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    dx * dx + dy * dy
+}
+
+/// Euclidean distance between two coordinates using overflow-safe `hypot`.
+@inline
+pub fn euclidean_distance_coord(a: Coord, b: Coord) -> f64 {
+    (b.x - a.x).hypot(b.y - a.y)
+}
+
+/// Euclidean distance between two `Point`s.
+@inline
+pub fn euclidean_distance_point(a: Point, b: Point) -> f64 {
+    euclidean_distance_coord(a.coord(), b.coord())
+}
+
+/// Overflow-safe closest coordinate on line segment `line` to query coordinate `p`.
+/// Measures projection from the nearer endpoint to eliminate cancellation on long segments.
+pub fn closest_coord_on_line(line: Line, p: Coord) -> Coord {
+    let a = line.start
+    let b = line.end
+    if a == b {
+        return a
+    }
+    let da = euclidean_distance_coord(p, a)
+    let db = euclidean_distance_coord(p, b)
+    let (orig, dest) = if db < da { (b, a) } else { (a, b) }
+
+    let dx = dest.x - orig.x
+    let dy = dest.y - orig.y
+    let scale_dir: f64 = 1.0
+    if !dx.is_finite() || !dy.is_finite() {
+        dx = 0.5 * dest.x - 0.5 * orig.x
+        dy = 0.5 * dest.y - 0.5 * orig.y
+        scale_dir = 0.5
+    }
+    let seg_len = dx.hypot(dy)
+    if seg_len == 0.0 {
+        return orig
+    }
+    let ux = dx / seg_len
+    let uy = dy / seg_len
+
+    let px = p.x - orig.x
+    let py = p.y - orig.y
+    let scale_p: f64 = 1.0
+    if !px.is_finite() || !py.is_finite() {
+        px = 0.5 * p.x - 0.5 * orig.x
+        py = 0.5 * p.y - 0.5 * orig.y
+        scale_p = 0.5
+    }
+    // `proj` is along unit vector `(ux, uy)`, scaled by `scale_p`.
+    // Actual parameter `t = (proj / scale_p) / (seg_len / scale_dir) = (proj / seg_len) * (scale_dir / scale_p)`.
+    let proj = px * ux + py * uy
+    let t = (proj / seg_len) * (scale_dir / scale_p)
+    if t <= 0.0 {
+        orig
+    } else if t >= 1.0 {
+        dest
+    } else {
+        let s = 1.0 - t
+        Coord {
+            x: orig.x * s + dest.x * t,
+            y: orig.y * s + dest.y * t,
+        }
+    }
+}
+
+/// Squared Euclidean distance from `p` to line segment `line`.
+pub fn point_to_line_distance_sq(p: Coord, line: Line) -> f64 {
+    let c = closest_coord_on_line(line, p)
+    euclidean_distance_sq_coord(p, c)
+}
+
+/// Euclidean distance from `p` to line segment `line`.
+pub fn point_to_line_distance(p: Coord, line: Line) -> f64 {
+    let c = closest_coord_on_line(line, p)
+    euclidean_distance_coord(p, c)
+}
+
+/// Euclidean distance from `p` to a `LineString` (`0.0` if empty -> returns `0.0`? No, `INFINITY` when empty; matches non-empty min).
+pub fn point_to_linestring_distance(p: Coord, ls: LineString) -> f64 {
+    let n = ls.coords.len()
+    if n == 0 { return std.f64.INFINITY }
+    if n == 1 { return euclidean_distance_coord(p, ls.coords[0]) }
+    let best = std.f64.INFINITY
+    for i in 0..(n - 1) {
+        let d = point_to_line_distance(p, Line { start: ls.coords[i], end: ls.coords[i + 1] })
+        if d < best { best = d }
+        if best == 0.0 { return 0.0 }
+    }
+    best
+}
+
+/// Squared Euclidean distance from `p` to a `LineString`.
+pub fn point_to_linestring_distance_sq(p: Coord, ls: LineString) -> f64 {
+    let n = ls.coords.len()
+    if n == 0 { return std.f64.INFINITY }
+    if n == 1 { return euclidean_distance_sq_coord(p, ls.coords[0]) }
+    let best = std.f64.INFINITY
+    for i in 0..(n - 1) {
+        let d2 = point_to_line_distance_sq(p, Line { start: ls.coords[i], end: ls.coords[i + 1] })
+        if d2 < best { best = d2 }
+        if best == 0.0 { return 0.0 }
+    }
+    best
+}
+
+/// Euclidean distance from `p` to a `Polygon` (`0.0` if `p` is inside or on the boundary,
+/// otherwise the minimum distance to exterior and interior ring edges).
+pub fn point_to_polygon_distance(p: Coord, poly: Polygon) -> f64 {
+    if poly.is_empty() { return std.f64.INFINITY }
+    if !(point_in_polygon_pos(p.to_point(), poly) is .Outside) {
+        return 0.0
+    }
+    let best = point_to_linestring_distance(p, poly.exterior)
+    for hole in poly.interiors {
+        let d = point_to_linestring_distance(p, hole)
+        if d < best { best = d }
+    }
+    best
+}
+
+/// Squared Euclidean distance from `p` to a `Polygon`.
+pub fn point_to_polygon_distance_sq(p: Coord, poly: Polygon) -> f64 {
+    if poly.is_empty() { return std.f64.INFINITY }
+    if !(point_in_polygon_pos(p.to_point(), poly) is .Outside) {
+        return 0.0
+    }
+    let best = point_to_linestring_distance_sq(p, poly.exterior)
+    for hole in poly.interiors {
+        let d2 = point_to_linestring_distance_sq(p, hole)
+        if d2 < best { best = d2 }
+    }
+    best
+}
+
+/// Euclidean distance between two line segments.
+pub fn line_to_line_distance(a: Line, b: Line) -> f64 {
+    if intersects_line_line(a, b) {
+        return 0.0
+    }
+    let d1 = point_to_line_distance(a.start, b)
+    let d2 = point_to_line_distance(a.end, b)
+    let d3 = point_to_line_distance(b.start, a)
+    let d4 = point_to_line_distance(b.end, a)
+    d1.min(d2).min(d3.min(d4))
+}
+
+/// Minimum Euclidean distance between two `LineString`s.
+pub fn linestring_to_linestring_distance(a: LineString, b: LineString) -> f64 {
+    let na = a.coords.len()
+    let nb = b.coords.len()
+    if na == 0 || nb == 0 { return std.f64.INFINITY }
+    if na == 1 { return point_to_linestring_distance(a.coords[0], b) }
+    if nb == 1 { return point_to_linestring_distance(b.coords[0], a) }
+    let best = std.f64.INFINITY
+    for i in 0..(na - 1) {
+        let la = Line { start: a.coords[i], end: a.coords[i + 1] }
+        for j in 0..(nb - 1) {
+            let lb = Line { start: b.coords[j], end: b.coords[j + 1] }
+            let d = line_to_line_distance(la, lb)
+            if d < best { best = d }
+            if best == 0.0 { return 0.0 }
+        }
+    }
+    best
+}
+
+/// Minimum Euclidean distance between two `Polygon`s (`0.0` if they intersect or one contains the other).
+pub fn polygon_to_polygon_distance(a: Polygon, b: Polygon) -> f64 {
+    if a.is_empty() || b.is_empty() { return std.f64.INFINITY }
+    if intersects_polygon_polygon(a, b) { return 0.0 }
+    let best = linestring_to_linestring_distance(a.exterior, b.exterior)
+    for ha in a.interiors {
+        let d = linestring_to_linestring_distance(ha, b.exterior)
+        if d < best { best = d }
+    }
+    for hb in b.interiors {
+        let d = linestring_to_linestring_distance(a.exterior, hb)
+        if d < best { best = d }
+    }
+    best
+}
+
+/// Euclidean length of a single `Line` segment.
+@inline
+pub fn euclidean_length_line(l: Line) -> f64 {
+    euclidean_distance_coord(l.start, l.end)
+}
+
+/// Euclidean length of a `LineString`.
+pub fn euclidean_length(ls: LineString) -> f64 {
+    let n = ls.coords.len()
+    if n < 2 { return 0.0 }
+    let total = 0.0
+    for i in 0..(n - 1) {
+        total += euclidean_distance_coord(ls.coords[i], ls.coords[i + 1])
+    }
+    total
+}
+
+/// Euclidean length of a `MultiLineString`.
+pub fn euclidean_length_multi(mls: MultiLineString) -> f64 {
+    let total = 0.0
+    for ls in mls.lines {
+        total += euclidean_length(ls)
+    }
+    total
+}
+
+/// Helper: selects the better (closer) of two `Closest` candidates with respect to `p`.
+pub fn Closest.best_of(a: Closest, b: Closest, p: Point) -> Closest {
+    match (a, b) {
+        (.Intersection(pt), _) => .Intersection(pt),
+        (_, .Intersection(pt)) => .Intersection(pt),
+        (.Indeterminate, other) => other,
+        (other, .Indeterminate) => other,
+        (.SinglePoint(pa), .SinglePoint(pb)) => {
+            if euclidean_distance_point(pa, p) <= euclidean_distance_point(pb, p) {
+                .SinglePoint(pa)
+            } else {
+                .SinglePoint(pb)
+            }
+        },
+    }
+}
+
+/// Closest point on a `Point` to `p`.
+pub fn closest_point_on_point(target: Point, p: Point) -> Closest {
+    if target == p {
+        .Intersection(target)
+    } else {
+        .SinglePoint(target)
+    }
+}
+
+/// Closest point on a `Line` segment to `p`.
+pub fn closest_point_on_line(line: Line, p: Point) -> Closest {
+    if line.start == line.end {
+        let pt = line.start.to_point()
+        return if pt == p { .Intersection(pt) } else { .SinglePoint(pt) }
+    }
+    let c = closest_coord_on_line(line, p.coord())
+    let pt = c.to_point()
+    if intersects_coord_line(p.coord(), line) {
+        .Intersection(pt)
+    } else {
+        .SinglePoint(pt)
+    }
+}
+
+/// Closest point on a `LineString` to `p`.
+pub fn closest_point_on_linestring(ls: LineString, p: Point) -> Closest {
+    let n = ls.coords.len()
+    if n == 0 { return .Indeterminate }
+    if n == 1 { return closest_point_on_point(ls.coords[0].to_point(), p) }
+    let best: Closest = .Indeterminate
+    for i in 0..(n - 1) {
+        let cand = closest_point_on_line(Line { start: ls.coords[i], end: ls.coords[i + 1] }, p)
+        best = Closest.best_of(best, cand, p)
+        if best is .Intersection(_) { return best }
+    }
+    best
+}
+
+/// Closest point on a `Polygon` to `p`.
+pub fn closest_point_on_polygon(poly: Polygon, p: Point) -> Closest {
+    if poly.is_empty() { return .Indeterminate }
+    if !(point_in_polygon_pos(p, poly) is .Outside) {
+        return .Intersection(p)
+    }
+    let best = closest_point_on_linestring(poly.exterior, p)
+    for hole in poly.interiors {
+        let cand = closest_point_on_linestring(hole, p)
+        best = Closest.best_of(best, cand, p)
+        if best is .Intersection(_) { return best }
+    }
+    best
+}
+
+/// Closest point on any `Geometry` to `p`.
+pub fn closest_point(g: Geometry, p: Point) -> Closest {
+    match g {
+        .Point(pt) => closest_point_on_point(pt, p),
+        .PointEmpty => .Indeterminate,
+        .Line(l) => closest_point_on_line(l, p),
+        .LineString(ls) => closest_point_on_linestring(ls, p),
+        .Polygon(poly) => closest_point_on_polygon(poly, p),
+        .Rect(r) => closest_point_on_polygon(r.to_polygon(), p),
+        .MultiPoint(mp) => {
+            let best: Closest = .Indeterminate
+            for pt in mp.points {
+                best = Closest.best_of(best, closest_point_on_point(pt, p), p)
+                if best is .Intersection(_) { return best }
+            }
+            best
+        },
+        .MultiLineString(mls) => {
+            let best: Closest = .Indeterminate
+            for ls in mls.lines {
+                best = Closest.best_of(best, closest_point_on_linestring(ls, p), p)
+                if best is .Intersection(_) { return best }
+            }
+            best
+        },
+        .MultiPolygon(mp) => {
+            let best: Closest = .Indeterminate
+            for poly in mp.polygons {
+                best = Closest.best_of(best, closest_point_on_polygon(poly, p), p)
+                if best is .Intersection(_) { return best }
+            }
+            best
+        },
+        .GeometryCollection(gc) => {
+            let best: Closest = .Indeterminate
+            for child in gc.geometries {
+                best = Closest.best_of(best, closest_point(child, p), p)
+                if best is .Intersection(_) { return best }
+            }
+            best
+        },
+    }
+}

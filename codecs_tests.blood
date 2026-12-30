@@ -1,0 +1,174 @@
+/// Complete round-trip and error-handling tests for GeoJSON (RFC 7946) and WKT codecs,
+/// plus cross-codec GeoJSON <-> WKT round-trips.
+namespace geo_rstar
+
+test "geojson all geometry types round-trip" {
+    let pt = Geometry.Point(Point.new(-46.633308, -23.55052))
+    let pt_empty = Geometry.PointEmpty
+    let mpt = Geometry.MultiPoint(MultiPoint.new([Point.new(1.0, 2.0), Point.new(-3.5, 4.25)]))
+    let ls = Geometry.LineString(LineString.new([
+        Coord.new(0.0, 0.0),
+        Coord.new(1.5, 2.5),
+        Coord.new(3.0, -1.0),
+    ]))
+    let mls = Geometry.MultiLineString(MultiLineString.new([
+        LineString.new([Coord.new(0.0, 0.0), Coord.new(1.0, 1.0)]),
+        LineString.new([Coord.new(2.0, 2.0), Coord.new(3.0, 4.0)]),
+    ]))
+    let poly = Geometry.Polygon(Polygon.new(
+        LineString.new([
+            Coord.new(0.0, 0.0),
+            Coord.new(10.0, 0.0),
+            Coord.new(10.0, 10.0),
+            Coord.new(0.0, 10.0),
+            Coord.new(0.0, 0.0),
+        ]),
+        [
+            LineString.new([
+                Coord.new(2.0, 2.0),
+                Coord.new(2.0, 4.0),
+                Coord.new(4.0, 4.0),
+                Coord.new(4.0, 2.0),
+                Coord.new(2.0, 2.0),
+            ]),
+        ],
+    ))
+    let mpoly = Geometry.MultiPolygon(MultiPolygon.new([
+        Rect.new(Coord.new(0.0, 0.0), Coord.new(2.0, 2.0)).to_polygon(),
+        Rect.new(Coord.new(5.0, 5.0), Coord.new(7.0, 7.0)).to_polygon(),
+    ]))
+    let gc = Geometry.GeometryCollection(GeometryCollection.new([
+        pt.clone(),
+        ls.clone(),
+        poly.clone(),
+    ]))
+
+    let all: Vec<Geometry> = [pt, pt_empty, mpt, ls, mls, poly, mpoly, gc]
+    for g in all {
+        let encoded = geometry_to_geojson(g)
+        let decoded = parse_geojson_geometry(encoded)?
+        assert decoded == g
+    }
+
+    // 3D position [lon, lat, alt] accepted per RFC 7946 §3.1.1.
+    let g3d = parse_geojson_geometry(r#"{"type":"Point","coordinates":[-46.63,-23.55,760.5]}"#)?
+    assert g3d == .Point(Point.new(-46.63, -23.55))
+}
+
+test "geojson feature and feature_collection with id properties and bbox round-trip" {
+    let raw = r#"{"type":"FeatureCollection","bbox":[-46.64,-23.56,-43.17,-22.9],"features":[{"type":"Feature","id":"sp-01","bbox":[-46.64,-23.56,-46.63,-23.55],"geometry":{"type":"Point","coordinates":[-46.633308,-23.55052]},"properties":{"city":"São Paulo","pop":12300000,"capital":true,"tags":["br","se"]}},{"type":"Feature","id":42,"geometry":null,"properties":null}]}"#
+
+    let parsed = parse_geojson(raw)?
+    let re_encoded = to_geojson(parsed)
+    let reparsed = parse_geojson(re_encoded)?
+    assert parsed == reparsed
+
+    match parsed {
+        .FeatureCollection(fc) => {
+            assert fc.features.len() == 2
+            assert fc.bbox == .Some([-46.64, -23.56, -43.17, -22.9])
+            assert fc.features[0].id == .Some(.Str("sp-01"))
+            assert fc.features[0].geometry == .Some(.Point(Point.new(-46.633308, -23.55052)))
+            assert fc.features[1].id == .Some(.Int(42))
+            assert fc.features[1].geometry is .None
+            assert fc.features[1].properties is .None
+            let computed = compute_bbox_feature_collection(fc)
+            assert computed == .Some([-46.633308, -23.55052, -46.633308, -23.55052])
+        },
+        _ => assert false,
+    }
+}
+
+test "geojson validation errors on malformed inputs" {
+    let bad_inputs: Vec<str> = [
+        "{not json",
+        r#"{"type":"UnknownType","coordinates":[0,0]}"#,
+        r#"{"type":"Point","coordinates":[1]}"#,
+        r#"{"type":"LineString","coordinates":[[0,0]]}"#,
+        r#"{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1]]]}"#,
+        r#"{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,1]]]}"#,
+        r#"{"type":"Feature","geometry":null,"properties":[1,2,3]}"#,
+        r#"{"type":"Feature","id":true,"geometry":null,"properties":null}"#,
+        r#"{"type":"Point","coordinates":[0,0],"bbox":[0,0,1]}"#,
+    ]
+    for src in bad_inputs {
+        let r = try { parse_geojson(src)? }
+        assert r.is_err()
+    }
+}
+
+test "wkt all geometry types empty variants and shorthand round-trip" {
+    let canonical_cases: Vec<str> = [
+        "POINT (10 -20.5)",
+        "POINT EMPTY",
+        "LINESTRING (0 0, 1.5 2.5, 10 -3)",
+        "LINESTRING EMPTY",
+        "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))",
+        "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 2 4, 4 4, 4 2, 2 2))",
+        "POLYGON EMPTY",
+        "MULTIPOINT ((10 40), (40 30), (20 20), (30 10))",
+        "MULTIPOINT EMPTY",
+        "MULTILINESTRING ((10 10, 20 20, 10 40), (40 40, 30 30, 40 20, 30 10))",
+        "MULTILINESTRING EMPTY",
+        "MULTIPOLYGON (((30 20, 45 40, 10 40, 30 20)), ((15 5, 40 10, 10 20, 5 10, 15 5)))",
+        "MULTIPOLYGON EMPTY",
+        "GEOMETRYCOLLECTION (POINT (4 6), LINESTRING (4 6, 7 10), POLYGON EMPTY)",
+        "GEOMETRYCOLLECTION EMPTY",
+    ]
+    for text in canonical_cases {
+        let g = parse_wkt(text)?
+        let formatted = to_wkt(g)
+        assert formatted == text
+        let reparsed = parse_wkt(formatted)?
+        assert reparsed == g
+    }
+
+    // Case-insensitive, whitespace, scientific notation, and PostGIS MULTIPOINT shorthand.
+    let g_short = parse_wkt("  multipoint ( 10 40 , 40 30 , 20 20 ) ")?
+    assert to_wkt(g_short) == "MULTIPOINT ((10 40), (40 30), (20 20))"
+
+    let g_sci = parse_wkt("point (1.5e-4 -2.5E+2)")?
+    match g_sci {
+        .Point(p) => assert p.approx_eq(Point.new(0.00015, -250.0), 1.0e-15),
+        _ => assert false,
+    }
+
+    // Cross-codec round-trip: WKT -> GeoJSON -> WKT.
+    let poly_wkt = "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 2 4, 4 4, 4 2, 2 2))"
+    let g1 = parse_wkt(poly_wkt)?
+    let gj_str = geometry_to_geojson(g1)
+    let g2 = parse_geojson_geometry(gj_str)?
+    assert to_wkt(g2) == poly_wkt
+    assert g1 == g2
+}
+
+test "wkt parser errors on malformed inputs" {
+    let bad_wkt: Vec<str> = [
+        "",
+        "TRIANGLE (0 0, 1 0, 0 1)",
+        "POINT (10)",
+        "POINT (10 20",
+        "POINT (10 20) EXTRA",
+        "POINT (nan 0)",
+        "LINESTRING (0 0, )",
+    ]
+    for src in bad_wkt {
+        let r = try { parse_wkt(src)? }
+        assert r.is_err()
+    }
+}
+
+test "seeded geojson and wkt round-trip property" (seed: u64, mut t: std.Tape) {
+    let n: u64 = 2 + t.pick(12)
+    let coords: Vec<Coord> = Vec.with_capacity<Coord>(n)
+    for _: u64 in 0..n {
+        let x = (t.pick(36000).to_i64() - 18000).to_f64() * 0.01
+        let y = (t.pick(18000).to_i64() - 9000).to_f64() * 0.01
+        coords.push(Coord.new(x, y))
+    }
+    let ls = Geometry.LineString(LineString.new(move coords))
+    let wkt_text = to_wkt(ls)
+    assert parse_wkt(wkt_text)? == ls
+    let gj_text = geometry_to_geojson(ls)
+    assert parse_geojson_geometry(gj_text)? == ls
+}

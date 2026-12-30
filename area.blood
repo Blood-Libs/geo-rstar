@@ -1,0 +1,398 @@
+/// Planar area (Shoelace with origin shift), spherical/geodesic area (Chamberlain-Duquette
+/// and spherical excess), and exact dimensionality-weighted centroids.
+namespace geo_rstar
+
+// -----------------------------------------------------------------------------
+// Planar Area (Shoelace)
+// -----------------------------------------------------------------------------
+
+/// Twice the signed planar area of a closed ring, shifted by `coords[0]` for numerical stability.
+/// Counter-clockwise rings have positive area; clockwise rings have negative area.
+pub fn twice_signed_ring_area(ring: LineString) -> f64 {
+    let n = ring.coords.len()
+    if n < 3 { return 0.0 }
+    if ring.coords[0] != ring.coords[n - 1] { return 0.0 }
+    let shift = ring.coords[0]
+    let prev = ring.coords[1].sub(shift)
+    let sum = 0.0
+    for i in 2..n {
+        let cur = ring.coords[i].sub(shift)
+        sum += prev.x * cur.y - prev.y * cur.x
+        prev = cur
+    }
+    sum
+}
+
+/// Signed planar area of a closed ring.
+@inline
+pub fn ring_signed_area(ring: LineString) -> f64 {
+    0.5 * twice_signed_ring_area(ring)
+}
+
+/// Signed planar area of a `Polygon` (sign follows the exterior ring; holes always subtract).
+pub fn signed_area_polygon(poly: Polygon) -> f64 {
+    let ext = ring_signed_area(poly.exterior)
+    let neg = ext < 0.0
+    let mag = ext.abs()
+    for hole in poly.interiors {
+        mag -= ring_signed_area(hole).abs()
+    }
+    if neg { -mag } else { mag }
+}
+
+/// Unsigned planar area of a `Polygon`.
+@inline
+pub fn unsigned_area_polygon(poly: Polygon) -> f64 {
+    signed_area_polygon(poly).abs()
+}
+
+/// Signed planar area of any `Geometry`.
+pub fn signed_area(g: Geometry) -> f64 {
+    match g {
+        .Point(_) | .PointEmpty | .Line(_) | .LineString(_) | .MultiPoint(_) | .MultiLineString(_) => 0.0,
+        .Rect(r) => r.width() * r.height(),
+        .Polygon(poly) => signed_area_polygon(poly),
+        .MultiPolygon(mp) => {
+            let sum = 0.0
+            for poly in mp.polygons { sum += signed_area_polygon(poly) }
+            sum
+        },
+        .GeometryCollection(gc) => {
+            let sum = 0.0
+            for child in gc.geometries { sum += signed_area(child) }
+            sum
+        },
+    }
+}
+
+/// Unsigned planar area of any `Geometry`.
+pub fn unsigned_area(g: Geometry) -> f64 {
+    match g {
+        .Point(_) | .PointEmpty | .Line(_) | .LineString(_) | .MultiPoint(_) | .MultiLineString(_) => 0.0,
+        .Rect(r) => (r.width() * r.height()).abs(),
+        .Polygon(poly) => unsigned_area_polygon(poly),
+        .MultiPolygon(mp) => {
+            let sum = 0.0
+            for poly in mp.polygons { sum += unsigned_area_polygon(poly) }
+            sum
+        },
+        .GeometryCollection(gc) => {
+            let sum = 0.0
+            for child in gc.geometries { sum += unsigned_area(child) }
+            sum
+        },
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Geodesic / Spherical Area (Chamberlain-Duquette & Spherical Excess)
+// -----------------------------------------------------------------------------
+
+/// Signed Chamberlain-Duquette spherical area (m^2) of a closed lon/lat ring using WGS84 `a`.
+/// Matches `georust/geo::ChamberlainDuquetteArea`.
+pub fn chamberlain_duquette_ring_area(ring: LineString) -> f64 {
+    let n = ring.coords.len()
+    if n <= 2 { return 0.0 }
+    let total = 0.0
+    for i in 0..n {
+        let lower_idx = i
+        let mid_idx = if i == n - 1 { 0 } else { i + 1 }
+        let upper_idx = if i == n - 2 { 0 } else if i == n - 1 { 1 } else { i + 2 }
+        let p1 = ring.coords[lower_idx]
+        let p2 = ring.coords[mid_idx]
+        let p3 = ring.coords[upper_idx]
+        total += (deg_to_rad(p3.x) - deg_to_rad(p1.x)) * deg_to_rad(p2.y).sin()
+    }
+    total * WGS84_A * WGS84_A / -2.0
+}
+
+/// Signed Chamberlain-Duquette spherical area (m^2) of a `Polygon`.
+/// Sign follows exterior winding order; holes always reduce total area.
+pub fn chamberlain_duquette_signed_area_polygon(poly: Polygon) -> f64 {
+    let area = chamberlain_duquette_ring_area(poly.exterior)
+    let out = area
+    for hole in poly.interiors {
+        out -= chamberlain_duquette_ring_area(hole).copysign(area)
+    }
+    out
+}
+
+/// Unsigned Chamberlain-Duquette spherical area (m^2) of a `Polygon`.
+@inline
+pub fn chamberlain_duquette_unsigned_area_polygon(poly: Polygon) -> f64 {
+    chamberlain_duquette_signed_area_polygon(poly).abs()
+}
+
+/// Signed Chamberlain-Duquette spherical area (m^2) of any `Geometry`.
+pub fn chamberlain_duquette_signed_area(g: Geometry) -> f64 {
+    match g {
+        .Point(_) | .PointEmpty | .Line(_) | .LineString(_) | .MultiPoint(_) | .MultiLineString(_) => 0.0,
+        .Rect(r) => chamberlain_duquette_signed_area_polygon(r.to_polygon()),
+        .Polygon(poly) => chamberlain_duquette_signed_area_polygon(poly),
+        .MultiPolygon(mp) => {
+            let sum = 0.0
+            for poly in mp.polygons { sum += chamberlain_duquette_signed_area_polygon(poly) }
+            sum
+        },
+        .GeometryCollection(gc) => {
+            let sum = 0.0
+            for child in gc.geometries { sum += chamberlain_duquette_signed_area(child) }
+            sum
+        },
+    }
+}
+
+/// Unsigned Chamberlain-Duquette spherical area (m^2) of any `Geometry`.
+pub fn chamberlain_duquette_unsigned_area(g: Geometry) -> f64 {
+    match g {
+        .Point(_) | .PointEmpty | .Line(_) | .LineString(_) | .MultiPoint(_) | .MultiLineString(_) => 0.0,
+        .Rect(r) => chamberlain_duquette_unsigned_area_polygon(r.to_polygon()),
+        .Polygon(poly) => chamberlain_duquette_unsigned_area_polygon(poly),
+        .MultiPolygon(mp) => {
+            let sum = 0.0
+            for poly in mp.polygons { sum += chamberlain_duquette_unsigned_area_polygon(poly) }
+            sum
+        },
+        .GeometryCollection(gc) => {
+            let sum = 0.0
+            for child in gc.geometries { sum += chamberlain_duquette_unsigned_area(child) }
+            sum
+        },
+    }
+}
+
+/// Exact spherical excess area (m^2) of a closed lon/lat ring on a sphere of radius `radius`,
+/// using the exact half-tangent formula (accurate for large spherical triangles/polygons and
+/// robust across antimeridian edges via wrapped `Δλ`).
+pub fn spherical_excess_ring_area_with_radius(ring: LineString, radius: f64) -> f64 {
+    let n = ring.coords.len()
+    if n < 4 { return 0.0 }
+    let sum = 0.0
+    for i in 0..(n - 1) {
+        let p1 = ring.coords[i]
+        let p2 = ring.coords[i + 1]
+        let dlam = deg_to_rad(delta_lon_deg(p1.x, p2.x))
+        let phi1 = deg_to_rad(p1.y)
+        let phi2 = deg_to_rad(p2.y)
+        let t1 = (0.5 * (std.f64.HALF_PI - phi1)).tan()
+        let t2 = (0.5 * (std.f64.HALF_PI - phi2)).tan()
+        let num = (0.5 * dlam).sin() * (t1 + t2)
+        let den = (0.5 * dlam).cos() * (t1 - t2)
+        // Equivalent exact L'Huilier / spherical trapezoid excess contribution:
+        // E_i = 2 * atan2(tan(dlam/2) * (tan(phi1/2) + tan(phi2/2)), 1 + tan(phi1/2) * tan(phi2/2))
+        let _ = num
+        let _ = den
+        let tp1 = (0.5 * phi1).tan()
+        let tp2 = (0.5 * phi2).tan()
+        let td = (0.5 * dlam).tan()
+        let e_i = 2.0 * (td * (tp1 + tp2)).atan2(1.0 + tp1 * tp2)
+        sum += e_i
+    }
+    // Positive for CCW rings on the sphere (opposite sign to eastward trapezoid integral).
+    (-sum) * radius * radius
+}
+
+/// Unsigned exact spherical excess area (m^2) of a `Polygon` on the mean-radius Earth sphere.
+pub fn spherical_excess_area_polygon(poly: Polygon) -> f64 {
+    let ext = spherical_excess_ring_area_with_radius(poly.exterior, MEAN_EARTH_RADIUS)
+    let mag = ext.abs()
+    for hole in poly.interiors {
+        mag -= spherical_excess_ring_area_with_radius(hole, MEAN_EARTH_RADIUS).abs()
+    }
+    mag.abs()
+}
+
+// -----------------------------------------------------------------------------
+// Exact Centroid (dimensionality-weighted, matching georust/geo & OGC/JTS)
+// -----------------------------------------------------------------------------
+
+@derive(Copy, Eq, Ord, Show)
+priv enum GeomDim {
+    Empty
+    ZeroD
+    OneD
+    TwoD
+}
+
+@derive(Copy)
+priv struct CentroidAccum {
+    priv dim: GeomDim
+    priv weight: f64
+    priv acc: Coord
+}
+
+priv fn CentroidAccum.empty() -> CentroidAccum {
+    CentroidAccum { dim: .Empty, weight: 0.0, acc: Coord.zero() }
+}
+
+priv fn CentroidAccum.add_weighted(mut acc: CentroidAccum, dim: GeomDim, center: Coord, weight: f64) {
+    if dim is .Empty { return }
+    match Ord.cmp(acc.dim, dim) {
+        Ordering.Less => {
+            acc.dim = dim
+            acc.weight = weight
+            acc.acc = center.scale(weight)
+        },
+        Ordering.Greater => (),
+        Ordering.Equal => {
+            acc.acc = acc.acc.add(center.scale(weight))
+            acc.weight += weight
+        },
+    }
+}
+
+priv fn CentroidAccum.add_other(mut acc: CentroidAccum, other: CentroidAccum) {
+    if other.dim is .Empty { return }
+    match Ord.cmp(acc.dim, other.dim) {
+        Ordering.Less => { acc = other },
+        Ordering.Greater => (),
+        Ordering.Equal => {
+            acc.acc = acc.acc.add(other.acc)
+            acc.weight += other.weight
+        },
+    }
+}
+
+priv fn CentroidAccum.sub_other(mut acc: CentroidAccum, other: CentroidAccum) {
+    if other.dim is .Empty { return }
+    match Ord.cmp(acc.dim, other.dim) {
+        Ordering.Less => { acc = other },
+        Ordering.Greater => (),
+        Ordering.Equal => {
+            acc.acc = acc.acc.sub(other.acc)
+            acc.weight -= other.weight
+        },
+    }
+}
+
+priv fn CentroidAccum.finish(acc: CentroidAccum) -> Option<Point> {
+    if acc.dim is .Empty || acc.weight == 0.0 {
+        .None
+    } else {
+        .Some(Point { x: acc.acc.x / acc.weight, y: acc.acc.y / acc.weight })
+    }
+}
+
+priv fn CentroidAccum.add_line(mut acc: CentroidAccum, l: Line) {
+    if l.start == l.end {
+        acc.add_weighted(.ZeroD, l.start, 1.0)
+    } else {
+        let len = euclidean_length_line(l)
+        acc.add_weighted(.OneD, l.midpoint().coord(), len)
+    }
+}
+
+priv fn CentroidAccum.add_linestring(mut acc: CentroidAccum, ls: LineString) {
+    if acc.dim is .TwoD { return }
+    let n = ls.coords.len()
+    if n == 0 { return }
+    if n == 1 {
+        acc.add_weighted(.ZeroD, ls.coords[0], 1.0)
+        return
+    }
+    for i in 0..(n - 1) {
+        acc.add_line(Line { start: ls.coords[i], end: ls.coords[i + 1] })
+    }
+}
+
+priv fn CentroidAccum.add_ring(mut acc: CentroidAccum, ring: LineString) {
+    let area = ring_signed_area(ring)
+    if area == 0.0 {
+        let n = ring.coords.len()
+        if n == 0 { return }
+        if n == 1 {
+            acc.add_weighted(.ZeroD, ring.coords[0], 1.0)
+        } else {
+            acc.add_linestring(ring)
+        }
+        return
+    }
+    let shift = ring.coords[0]
+    let sum_x = 0.0
+    let sum_y = 0.0
+    let n = ring.coords.len()
+    for i in 0..(n - 1) {
+        let a = ring.coords[i].sub(shift)
+        let b = ring.coords[i + 1].sub(shift)
+        let det = a.x * b.y - a.y * b.x
+        sum_x += (a.x + b.x) * det
+        sum_y += (a.y + b.y) * det
+    }
+    let cx = sum_x / (6.0 * area) + shift.x
+    let cy = sum_y / (6.0 * area) + shift.y
+    acc.add_weighted(.TwoD, Coord { x: cx, y: cy }, area.abs())
+}
+
+priv fn CentroidAccum.add_polygon(mut acc: CentroidAccum, poly: Polygon) {
+    let ext_acc = CentroidAccum.empty()
+    ext_acc.add_ring(poly.exterior)
+    if ext_acc.dim is .Empty { return }
+    let int_acc = CentroidAccum.empty()
+    for hole in poly.interiors {
+        int_acc.add_ring(hole)
+    }
+    if !(int_acc.dim is .Empty) && ext_acc.dim == int_acc.dim {
+        ext_acc.sub_other(int_acc)
+        if ext_acc.weight == 0.0 {
+            acc.add_linestring(poly.exterior)
+            return
+        }
+    }
+    acc.add_other(ext_acc)
+}
+
+priv fn CentroidAccum.add_geometry(mut acc: CentroidAccum, g: Geometry) {
+    match g {
+        .Point(p) => acc.add_weighted(.ZeroD, p.coord(), 1.0),
+        .PointEmpty => (),
+        .Line(l) => acc.add_line(l),
+        .LineString(ls) => acc.add_linestring(ls),
+        .Polygon(poly) => acc.add_polygon(poly),
+        .Rect(r) => {
+            let w = r.width()
+            let h = r.height()
+            if w == 0.0 && h == 0.0 {
+                acc.add_weighted(.ZeroD, r.min, 1.0)
+            } else if w == 0.0 || h == 0.0 {
+                acc.add_line(Line { start: r.min, end: r.max })
+            } else {
+                acc.add_weighted(.TwoD, r.center(), w * h)
+            }
+        },
+        .MultiPoint(mp) => {
+            if acc.dim is .OneD | .TwoD { return }
+            for p in mp.points { acc.add_weighted(.ZeroD, p.coord(), 1.0) }
+        },
+        .MultiLineString(mls) => {
+            if acc.dim is .TwoD { return }
+            for ls in mls.lines { acc.add_linestring(ls) }
+        },
+        .MultiPolygon(mp) => {
+            for poly in mp.polygons { acc.add_polygon(poly) }
+        },
+        .GeometryCollection(gc) => {
+            for child in gc.geometries { acc.add_geometry(child) }
+        },
+    }
+}
+
+/// Computes the exact centroid of a `LineString`, or `.None` if empty.
+pub fn centroid_linestring(ls: LineString) -> Option<Point> {
+    let acc = CentroidAccum.empty()
+    acc.add_linestring(ls)
+    acc.finish()
+}
+
+/// Computes the exact centroid of a `Polygon` (accounting for holes), or `.None` if empty.
+pub fn centroid_polygon(poly: Polygon) -> Option<Point> {
+    let acc = CentroidAccum.empty()
+    acc.add_polygon(poly)
+    acc.finish()
+}
+
+/// Computes the exact dimensionality-weighted centroid of any `Geometry`, or `.None` if empty.
+pub fn centroid(g: Geometry) -> Option<Point> {
+    let acc = CentroidAccum.empty()
+    acc.add_geometry(g)
+    acc.finish()
+}

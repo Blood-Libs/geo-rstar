@@ -1,0 +1,967 @@
+/// Core 2D geospatial geometry primitives, axis-aligned bounding boxes (`Rect` and `Aabb`),
+/// bounding-box computation, equality, and structural validation.
+namespace geo_rstar
+
+/// 2D Cartesian or geographic (`x = lon`, `y = lat`) coordinate.
+@derive(Copy, Eq, Show)
+pub struct Coord {
+    pub x: f64
+    pub y: f64
+}
+
+/// Constructs a `Coord` from `x` and `y`.
+@inline
+pub fn Coord.new(x: f64, y: f64) -> Coord {
+    Coord { x, y }
+}
+
+/// The origin coordinate `(0.0, 0.0)`.
+@inline
+pub fn Coord.zero() -> Coord {
+    Coord { x: 0.0, y: 0.0 }
+}
+
+/// Returns `true` when both `x` and `y` are finite IEEE-754 floats.
+@inline
+pub fn Coord.is_finite(c: Coord) -> bool {
+    c.x.is_finite() && c.y.is_finite()
+}
+
+/// Returns `true` when both components are within `eps` of `other`.
+@inline
+pub fn Coord.approx_eq(a: Coord, b: Coord, eps: f64) -> bool {
+    (a.x - b.x).abs() <= eps && (a.y - b.y).abs() <= eps
+}
+
+/// Vector addition `a + b`.
+@inline
+pub fn Coord.add(a: Coord, b: Coord) -> Coord {
+    Coord { x: a.x + b.x, y: a.y + b.y }
+}
+
+/// Vector subtraction `a - b`.
+@inline
+pub fn Coord.sub(a: Coord, b: Coord) -> Coord {
+    Coord { x: a.x - b.x, y: a.y - b.y }
+}
+
+/// Scalar multiplication `s * c`.
+@inline
+pub fn Coord.scale(c: Coord, s: f64) -> Coord {
+    Coord { x: c.x * s, y: c.y * s }
+}
+
+/// 2D dot product `a.x * b.x + a.y * b.y`.
+@inline
+pub fn Coord.dot(a: Coord, b: Coord) -> f64 {
+    a.x * b.x + a.y * b.y
+}
+
+/// 2D cross product (determinant) `a.x * b.y - a.y * b.x`.
+@inline
+pub fn Coord.cross(a: Coord, b: Coord) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+/// Squared Euclidean norm `x^2 + y^2`.
+@inline
+pub fn Coord.norm_sq(c: Coord) -> f64 {
+    c.x * c.x + c.y * c.y
+}
+
+/// Euclidean norm `hypot(x, y)`.
+@inline
+pub fn Coord.norm(c: Coord) -> f64 {
+    c.x.hypot(c.y)
+}
+
+/// Converts a `Coord` to a `Point`.
+@inline
+pub fn Coord.to_point(c: Coord) -> Point {
+    Point { x: c.x, y: c.y }
+}
+
+/// A single 2D point (`x` = easting/longitude, `y` = northing/latitude).
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: f64
+    pub y: f64
+}
+
+/// Constructs a `Point` from `x` and `y`.
+@inline
+pub fn Point.new(x: f64, y: f64) -> Point {
+    Point { x, y }
+}
+
+/// Constructs a `Point` from a `Coord`.
+@inline
+pub fn Point.from_coord(c: Coord) -> Point {
+    Point { x: c.x, y: c.y }
+}
+
+/// Extracts the underlying `Coord`.
+@inline
+pub fn Point.coord(p: Point) -> Coord {
+    Coord { x: p.x, y: p.y }
+}
+
+/// Returns `true` when both `x` and `y` are finite.
+@inline
+pub fn Point.is_finite(p: Point) -> bool {
+    p.x.is_finite() && p.y.is_finite()
+}
+
+/// Returns `true` when both coordinates are within `eps` of `other`.
+@inline
+pub fn Point.approx_eq(a: Point, b: Point, eps: f64) -> bool {
+    (a.x - b.x).abs() <= eps && (a.y - b.y).abs() <= eps
+}
+
+/// Returns the degenerate bounding `Rect` enclosing `p`.
+@inline
+pub fn Point.bounding_rect(p: Point) -> Rect {
+    let c = p.coord()
+    Rect { min: c, max: c }
+}
+
+/// A directed 2D line segment from `start` to `end`.
+@derive(Copy, Eq, Show)
+pub struct Line {
+    pub start: Coord
+    pub end: Coord
+}
+
+/// Constructs a `Line` segment from `start` to `end`.
+@inline
+pub fn Line.new(start: Coord, end: Coord) -> Line {
+    Line { start, end }
+}
+
+/// Horizontal displacement `end.x - start.x`.
+@inline
+pub fn Line.dx(l: Line) -> f64 {
+    l.end.x - l.start.x
+}
+
+/// Vertical displacement `end.y - start.y`.
+@inline
+pub fn Line.dy(l: Line) -> f64 {
+    l.end.y - l.start.y
+}
+
+/// Displacement vector `end - start`.
+@inline
+pub fn Line.delta(l: Line) -> Coord {
+    l.end.sub(l.start)
+}
+
+/// Determinant `start.x * end.y - start.y * end.x`.
+@inline
+pub fn Line.determinant(l: Line) -> f64 {
+    l.start.x * l.end.y - l.start.y * l.end.x
+}
+
+/// Midpoint of the segment.
+@inline
+pub fn Line.midpoint(l: Line) -> Point {
+    Point {
+        x: 0.5 * (l.start.x + l.end.x),
+        y: 0.5 * (l.start.y + l.end.y),
+    }
+}
+
+/// Returns `true` when both endpoints have finite coordinates.
+@inline
+pub fn Line.is_finite(l: Line) -> bool {
+    l.start.is_finite() && l.end.is_finite()
+}
+
+/// Bounding `Rect` of the line segment.
+@inline
+pub fn Line.bounding_rect(l: Line) -> Rect {
+    Rect.new(l.start, l.end)
+}
+
+/// An axis-aligned bounded 2D rectangle defined by normalized `min` and `max` corners.
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub min: Coord
+    pub max: Coord
+}
+
+/// Constructs a normalized `Rect` from any two opposite corners `a` and `b`.
+@inline
+pub fn Rect.new(a: Coord, b: Coord) -> Rect {
+    Rect {
+        min: Coord { x: a.x.min(b.x), y: a.y.min(b.y) },
+        max: Coord { x: a.x.max(b.x), y: a.y.max(b.y) },
+    }
+}
+
+/// Constructs a `Rect` from already ordered `min` and `max` corners.
+@inline
+pub fn Rect.from_min_max(min: Coord, max: Coord) -> Rect {
+    Rect.new(min, max)
+}
+
+/// Width `max.x - min.x`.
+@inline
+pub fn Rect.width(r: Rect) -> f64 {
+    r.max.x - r.min.x
+}
+
+/// Height `max.y - min.y`.
+@inline
+pub fn Rect.height(r: Rect) -> f64 {
+    r.max.y - r.min.y
+}
+
+/// Center coordinate of the rectangle.
+@inline
+pub fn Rect.center(r: Rect) -> Coord {
+    Coord {
+        x: 0.5 * (r.min.x + r.max.x),
+        y: 0.5 * (r.min.y + r.max.y),
+    }
+}
+
+/// Returns `true` when both corners are finite and properly ordered.
+@inline
+pub fn Rect.is_finite(r: Rect) -> bool {
+    r.min.is_finite() && r.max.is_finite() && r.min.x <= r.max.x && r.min.y <= r.max.y
+}
+
+/// Converts this `Rect` into an `Aabb`.
+@inline
+pub fn Rect.to_aabb(r: Rect) -> Aabb {
+    Aabb {
+        min_x: r.min.x,
+        min_y: r.min.y,
+        max_x: r.max.x,
+        max_y: r.max.y,
+    }
+}
+
+/// Converts this `Rect` into a closed counter-clockwise `Polygon`.
+pub fn Rect.to_polygon(r: Rect) -> Polygon {
+    let coords: Vec<Coord> = [
+        Coord { x: r.min.x, y: r.min.y },
+        Coord { x: r.max.x, y: r.min.y },
+        Coord { x: r.max.x, y: r.max.y },
+        Coord { x: r.min.x, y: r.max.y },
+        Coord { x: r.min.x, y: r.min.y },
+    ]
+    Polygon { exterior: LineString { coords }, interiors: [] }
+}
+
+/// Returns the smallest `Rect` enclosing both `a` and `b`.
+@inline
+pub fn Rect.merge(a: Rect, b: Rect) -> Rect {
+    Rect {
+        min: Coord { x: a.min.x.min(b.min.x), y: a.min.y.min(b.min.y) },
+        max: Coord { x: a.max.x.max(b.max.x), y: a.max.y.max(b.max.y) },
+    }
+}
+
+/// 2D axis-aligned bounding box used as the envelope in `RTree`.
+/// Supports an explicit empty state (`min_x > max_x`) matching `rstar::AABB`.
+@derive(Copy, Eq, Show)
+pub struct Aabb {
+    pub min_x: f64
+    pub min_y: f64
+    pub max_x: f64
+    pub max_y: f64
+}
+
+/// Helper: total-order less-or-equal consistent with `std.Ord` for `f64` (`-0.0 == 0.0`, NaN last).
+@inline
+pub fn f64_ord_le(a: f64, b: f64) -> bool {
+    !(Ord.cmp(a, b) is Ordering.Greater)
+}
+
+/// Helper: total-order less-than consistent with `std.Ord` for `f64`.
+@inline
+pub fn f64_ord_lt(a: f64, b: f64) -> bool {
+    Ord.cmp(a, b) is Ordering.Less
+}
+
+/// Helper: total-order minimum consistent with `std.Ord` for `f64` (keeps numbers over NaN).
+@inline
+pub fn f64_ord_min(a: f64, b: f64) -> f64 {
+    if Ord.cmp(a, b) is Ordering.Greater { b } else { a }
+}
+
+/// Helper: total-order maximum consistent with `std.Ord` for `f64` (`NaN` sorts greatest, matching `rstar`).
+@inline
+pub fn f64_ord_max(a: f64, b: f64) -> f64 {
+    if Ord.cmp(a, b) is Ordering.Less { b } else { a }
+}
+
+/// Returns an empty `Aabb` (identity element under `Aabb.merge`).
+@inline
+pub fn Aabb.empty() -> Aabb {
+    Aabb {
+        min_x: std.f64.INFINITY,
+        min_y: std.f64.INFINITY,
+        max_x: std.f64.NEG_INFINITY,
+        max_y: std.f64.NEG_INFINITY,
+    }
+}
+
+/// Returns `true` if this `Aabb` is empty.
+@inline
+pub fn Aabb.is_empty(a: Aabb) -> bool {
+    f64_ord_lt(a.max_x, a.min_x) || f64_ord_lt(a.max_y, a.min_y)
+}
+
+/// Constructs a degenerate `Aabb` enclosing a single coordinate.
+@inline
+pub fn Aabb.from_point(c: Coord) -> Aabb {
+    Aabb { min_x: c.x, min_y: c.y, max_x: c.x, max_y: c.y }
+}
+
+/// Constructs an `Aabb` from two arbitrary opposite corners.
+@inline
+pub fn Aabb.from_corners(a: Coord, b: Coord) -> Aabb {
+    Aabb {
+        min_x: f64_ord_min(a.x, b.x),
+        min_y: f64_ord_min(a.y, b.y),
+        max_x: f64_ord_max(a.x, b.x),
+        max_y: f64_ord_max(a.y, b.y),
+    }
+}
+
+/// Constructs an `Aabb` from explicit bounds (normalized if inverted).
+@inline
+pub fn Aabb.from_bounds(x1: f64, y1: f64, x2: f64, y2: f64) -> Aabb {
+    Aabb.from_corners(Coord { x: x1, y: y1 }, Coord { x: x2, y: y2 })
+}
+
+/// Constructs the smallest `Aabb` enclosing a disk of radius `dist` centered at `center`.
+@inline
+pub fn Aabb.from_center(center: Coord, dist: f64) -> Aabb {
+    let d = dist.abs()
+    Aabb {
+        min_x: center.x - d,
+        min_y: center.y - d,
+        max_x: center.x + d,
+        max_y: center.y + d,
+    }
+}
+
+/// Lower corner `(min_x, min_y)`.
+@inline
+pub fn Aabb.lower(a: Aabb) -> Coord {
+    Coord { x: a.min_x, y: a.min_y }
+}
+
+/// Upper corner `(max_x, max_y)`.
+@inline
+pub fn Aabb.upper(a: Aabb) -> Coord {
+    Coord { x: a.max_x, y: a.max_y }
+}
+
+/// Converts a non-empty `Aabb` into a `Rect`.
+@inline
+pub fn Aabb.to_rect(a: Aabb) -> Option<Rect> {
+    if a.is_empty() {
+        .None
+    } else {
+        .Some(Rect {
+            min: Coord { x: a.min_x, y: a.min_y },
+            max: Coord { x: a.max_x, y: a.max_y },
+        })
+    }
+}
+
+/// Expands `a` in place to also enclose `b`.
+@inline
+pub fn Aabb.merge(mut a: Aabb, b: Aabb) {
+    if b.is_empty() { return }
+    if a.is_empty() {
+        a = b
+        return
+    }
+    a.min_x = f64_ord_min(a.min_x, b.min_x)
+    a.min_y = f64_ord_min(a.min_y, b.min_y)
+    a.max_x = f64_ord_max(a.max_x, b.max_x)
+    a.max_y = f64_ord_max(a.max_y, b.max_y)
+}
+
+/// Returns the smallest `Aabb` enclosing both `a` and `b`.
+@inline
+pub fn Aabb.merged(a: Aabb, b: Aabb) -> Aabb {
+    let out = a
+    out.merge(b)
+    out
+}
+
+/// Returns `true` if `point` lies inside or on the boundary of `a`.
+@inline
+pub fn Aabb.contains_point(a: Aabb, point: Coord) -> bool {
+    if a.is_empty() { return false }
+    f64_ord_le(a.min_x, point.x)
+        && f64_ord_le(point.x, a.max_x)
+        && f64_ord_le(a.min_y, point.y)
+        && f64_ord_le(point.y, a.max_y)
+}
+
+/// Returns `true` if `a` completely encloses `other`.
+@inline
+pub fn Aabb.contains_aabb(a: Aabb, other: Aabb) -> bool {
+    if a.is_empty() || other.is_empty() { return false }
+    f64_ord_le(a.min_x, other.min_x)
+        && f64_ord_le(other.max_x, a.max_x)
+        && f64_ord_le(a.min_y, other.min_y)
+        && f64_ord_le(other.max_y, a.max_y)
+}
+
+/// Returns `true` if `a` and `other` share at least one point (inclusive of boundary).
+@inline
+pub fn Aabb.intersects(a: Aabb, other: Aabb) -> bool {
+    if a.is_empty() || other.is_empty() { return false }
+    f64_ord_le(a.min_x, other.max_x)
+        && f64_ord_le(other.min_x, a.max_x)
+        && f64_ord_le(a.min_y, other.max_y)
+        && f64_ord_le(other.min_y, a.max_y)
+}
+
+/// Area of the bounding box (`0.0` if empty or degenerate).
+@inline
+pub fn Aabb.area(a: Aabb) -> f64 {
+    if a.is_empty() { return 0.0 }
+    let w = (a.max_x - a.min_x).max(0.0)
+    let h = (a.max_y - a.min_y).max(0.0)
+    w * h
+}
+
+/// Area of the intersection between `a` and `other` (`0.0` if disjoint).
+@inline
+pub fn Aabb.intersection_area(a: Aabb, other: Aabb) -> f64 {
+    if !a.intersects(other) { return 0.0 }
+    let ix0 = f64_ord_max(a.min_x, other.min_x)
+    let iy0 = f64_ord_max(a.min_y, other.min_y)
+    let ix1 = f64_ord_min(a.max_x, other.max_x)
+    let iy1 = f64_ord_min(a.max_y, other.max_y)
+    let w = (ix1 - ix0).max(0.0)
+    let h = (iy1 - iy0).max(0.0)
+    w * h
+}
+
+/// Half-perimeter margin `(max_x - min_x) + (max_y - min_y)` used by R*-tree split axis selection.
+@inline
+pub fn Aabb.perimeter_value(a: Aabb) -> f64 {
+    if a.is_empty() { return 0.0 }
+    ((a.max_x - a.min_x) + (a.max_y - a.min_y)).max(0.0)
+}
+
+/// Center coordinate of `a`.
+@inline
+pub fn Aabb.center(a: Aabb) -> Coord {
+    Coord {
+        x: 0.5 * (a.min_x + a.max_x),
+        y: 0.5 * (a.min_y + a.max_y),
+    }
+}
+
+/// Closest point within `a` to `point`.
+@inline
+pub fn Aabb.min_point(a: Aabb, point: Coord) -> Coord {
+    let cx = if point.x < a.min_x { a.min_x } else if point.x > a.max_x { a.max_x } else { point.x }
+    let cy = if point.y < a.min_y { a.min_y } else if point.y > a.max_y { a.max_y } else { point.y }
+    Coord { x: cx, y: cy }
+}
+
+/// Squared Euclidean distance from `point` to the closest point inside `a`.
+@inline
+pub fn Aabb.distance_2(a: Aabb, point: Coord) -> f64 {
+    if a.is_empty() { return std.f64.INFINITY }
+    let dx = if point.x < a.min_x {
+        a.min_x - point.x
+    } else if point.x > a.max_x {
+        point.x - a.max_x
+    } else {
+        0.0
+    }
+    let dy = if point.y < a.min_y {
+        a.min_y - point.y
+    } else if point.y > a.max_y {
+        point.y - a.max_y
+    } else {
+        0.0
+    }
+    dx * dx + dy * dy
+}
+
+/// Roussopoulos minimax squared distance upper bound (`MINMAXDIST^2`) for nearest-neighbor pruning.
+/// Guarantees that at least one object inside `a` lies within this squared distance of `point`.
+@inline
+pub fn Aabb.min_max_dist_2(a: Aabb, point: Coord) -> f64 {
+    if a.is_empty() { return std.f64.INFINITY }
+    let dx_lo = a.min_x - point.x
+    let dx_hi = a.max_x - point.x
+    let dx_lo2 = dx_lo * dx_lo
+    let dx_hi2 = dx_hi * dx_hi
+    let (rx_min, rx_max) = if f64_ord_lt(dx_hi2, dx_lo2) { (dx_hi2, dx_lo2) } else { (dx_lo2, dx_hi2) }
+
+    let dy_lo = a.min_y - point.y
+    let dy_hi = a.max_y - point.y
+    let dy_lo2 = dy_lo * dy_lo
+    let dy_hi2 = dy_hi * dy_hi
+    let (ry_min, ry_max) = if f64_ord_lt(dy_hi2, dy_lo2) { (dy_hi2, dy_lo2) } else { (dy_lo2, dy_hi2) }
+
+    let cand_x = rx_min + ry_max
+    let cand_y = rx_max + ry_min
+    f64_ord_min(cand_x, cand_y)
+}
+
+/// Ordered sequence of connected coordinates forming a polyline.
+@derive(Eq, Show)
+pub struct LineString {
+    pub coords: Vec<Coord>
+}
+
+/// Creates an empty `LineString`.
+pub fn LineString.empty() -> LineString {
+    LineString { coords: [] }
+}
+
+/// Creates a `LineString` from a vector of coordinates.
+pub fn LineString.new(move coords: Vec<Coord>) -> LineString {
+    LineString { coords }
+}
+
+/// Number of coordinates in the `LineString`.
+@inline
+pub fn LineString.len(ls: LineString) -> u64 {
+    ls.coords.len()
+}
+
+/// Returns `true` if the `LineString` has no coordinates.
+@inline
+pub fn LineString.is_empty(ls: LineString) -> bool {
+    ls.coords.is_empty()
+}
+
+/// Returns `true` if the `LineString` is empty or its first and last coordinates match.
+pub fn LineString.is_closed(ls: LineString) -> bool {
+    let n = ls.coords.len()
+    if n == 0 { return true }
+    ls.coords[0] == ls.coords[n - 1]
+}
+
+/// Ensures a non-empty `LineString` is closed by appending its first coordinate if needed.
+pub fn LineString.close(mut ls: LineString) {
+    let n = ls.coords.len()
+    if n > 0 && ls.coords[0] != ls.coords[n - 1] {
+        let first = ls.coords[0]
+        ls.coords.push(first)
+    }
+}
+
+/// Returns all consecutive `Line` segments of this `LineString`.
+pub fn LineString.lines(ls: LineString) -> Vec<Line> {
+    let n = ls.coords.len()
+    if n < 2 { return [] }
+    let out: Vec<Line> = Vec.with_capacity<Line>(n - 1)
+    for i in 0..(n - 1) {
+        out.push(Line { start: ls.coords[i], end: ls.coords[i + 1] })
+    }
+    out
+}
+
+/// Returns `true` when all coordinates are finite.
+pub fn LineString.is_finite(ls: LineString) -> bool {
+    for c in ls.coords {
+        if !c.is_finite() { return false }
+    }
+    true
+}
+
+/// Computes the bounding `Rect` of all coordinates in `ls`, or `.None` if empty.
+pub fn LineString.bounding_rect(ls: LineString) -> Option<Rect> {
+    if ls.coords.is_empty() { return .None }
+    let min_x = ls.coords[0].x
+    let min_y = ls.coords[0].y
+    let max_x = min_x
+    let max_y = min_y
+    for i in 1..ls.coords.len() {
+        let c = ls.coords[i]
+        min_x = min_x.min(c.x)
+        min_y = min_y.min(c.y)
+        max_x = max_x.max(c.x)
+        max_y = max_y.max(c.y)
+    }
+    .Some(Rect {
+        min: Coord { x: min_x, y: min_y },
+        max: Coord { x: max_x, y: max_y },
+    })
+}
+
+/// A planar polygon consisting of one `exterior` ring and zero or more `interiors` (holes).
+@derive(Eq, Show)
+pub struct Polygon {
+    pub exterior: LineString
+    pub interiors: Vec<LineString>
+}
+
+/// Creates an empty `Polygon`.
+pub fn Polygon.empty() -> Polygon {
+    Polygon { exterior: LineString.empty(), interiors: [] }
+}
+
+/// Creates a `Polygon`, automatically closing non-empty open rings (matching `georust/geo`).
+pub fn Polygon.new(move exterior: LineString, move interiors: Vec<LineString>) -> Polygon {
+    let ext = move exterior
+    ext.close()
+    let holes: Vec<LineString> = Vec.with_capacity<LineString>(interiors.len())
+    for h in move interiors {
+        let ring = move h
+        ring.close()
+        holes.push(move ring)
+    }
+    Polygon { exterior: move ext, interiors: move holes }
+}
+
+/// Creates a `Polygon` with an exterior ring and no holes.
+pub fn Polygon.from_exterior(move exterior: LineString) -> Polygon {
+    Polygon.new(move exterior, [])
+}
+
+/// Returns `true` if the exterior ring has no coordinates.
+@inline
+pub fn Polygon.is_empty(poly: Polygon) -> bool {
+    poly.exterior.is_empty()
+}
+
+/// Returns `true` when all exterior and interior coordinates are finite.
+pub fn Polygon.is_finite(poly: Polygon) -> bool {
+    if !poly.exterior.is_finite() { return false }
+    for hole in poly.interiors {
+        if !hole.is_finite() { return false }
+    }
+    true
+}
+
+/// Computes the bounding `Rect` of the polygon's exterior ring, or `.None` if empty.
+pub fn Polygon.bounding_rect(poly: Polygon) -> Option<Rect> {
+    poly.exterior.bounding_rect()
+}
+
+/// Collection of `Point`s.
+@derive(Eq, Show)
+pub struct MultiPoint {
+    pub points: Vec<Point>
+}
+
+/// Creates an empty `MultiPoint`.
+pub fn MultiPoint.empty() -> MultiPoint {
+    MultiPoint { points: [] }
+}
+
+/// Creates a `MultiPoint` from a vector of points.
+pub fn MultiPoint.new(move points: Vec<Point>) -> MultiPoint {
+    MultiPoint { points }
+}
+
+/// Returns `true` if empty.
+@inline
+pub fn MultiPoint.is_empty(mp: MultiPoint) -> bool {
+    mp.points.is_empty()
+}
+
+/// Bounding `Rect` of all points, or `.None` if empty.
+pub fn MultiPoint.bounding_rect(mp: MultiPoint) -> Option<Rect> {
+    if mp.points.is_empty() { return .None }
+    let min_x = mp.points[0].x
+    let min_y = mp.points[0].y
+    let max_x = min_x
+    let max_y = min_y
+    for i in 1..mp.points.len() {
+        let p = mp.points[i]
+        min_x = min_x.min(p.x)
+        min_y = min_y.min(p.y)
+        max_x = max_x.max(p.x)
+        max_y = max_y.max(p.y)
+    }
+    .Some(Rect {
+        min: Coord { x: min_x, y: min_y },
+        max: Coord { x: max_x, y: max_y },
+    })
+}
+
+/// Collection of `LineString`s.
+@derive(Eq, Show)
+pub struct MultiLineString {
+    pub lines: Vec<LineString>
+}
+
+/// Creates an empty `MultiLineString`.
+pub fn MultiLineString.empty() -> MultiLineString {
+    MultiLineString { lines: [] }
+}
+
+/// Creates a `MultiLineString` from a vector of line strings.
+pub fn MultiLineString.new(move lines: Vec<LineString>) -> MultiLineString {
+    MultiLineString { lines }
+}
+
+/// Returns `true` if empty or all member line strings are empty.
+pub fn MultiLineString.is_empty(mls: MultiLineString) -> bool {
+    for ls in mls.lines {
+        if !ls.is_empty() { return false }
+    }
+    true
+}
+
+/// Bounding `Rect` across all member line strings, or `.None` if empty.
+pub fn MultiLineString.bounding_rect(mls: MultiLineString) -> Option<Rect> {
+    let acc: Option<Rect> = .None
+    for ls in mls.lines {
+        match ls.bounding_rect() {
+            .Some(r) => {
+                acc = match acc {
+                    .Some(prev) => .Some(prev.merge(r)),
+                    .None => .Some(r),
+                }
+            },
+            .None => (),
+        }
+    }
+    acc
+}
+
+/// Collection of `Polygon`s.
+@derive(Eq, Show)
+pub struct MultiPolygon {
+    pub polygons: Vec<Polygon>
+}
+
+/// Creates an empty `MultiPolygon`.
+pub fn MultiPolygon.empty() -> MultiPolygon {
+    MultiPolygon { polygons: [] }
+}
+
+/// Creates a `MultiPolygon` from a vector of polygons.
+pub fn MultiPolygon.new(move polygons: Vec<Polygon>) -> MultiPolygon {
+    MultiPolygon { polygons }
+}
+
+/// Returns `true` if empty or all member polygons are empty.
+pub fn MultiPolygon.is_empty(mp: MultiPolygon) -> bool {
+    for poly in mp.polygons {
+        if !poly.is_empty() { return false }
+    }
+    true
+}
+
+/// Bounding `Rect` across all member polygons, or `.None` if empty.
+pub fn MultiPolygon.bounding_rect(mp: MultiPolygon) -> Option<Rect> {
+    let acc: Option<Rect> = .None
+    for poly in mp.polygons {
+        match poly.bounding_rect() {
+            .Some(r) => {
+                acc = match acc {
+                    .Some(prev) => .Some(prev.merge(r)),
+                    .None => .Some(r),
+                }
+            },
+            .None => (),
+        }
+    }
+    acc
+}
+
+/// Heterogeneous collection of geometries.
+@derive(Eq, Show)
+pub struct GeometryCollection {
+    pub geometries: Vec<Geometry>
+}
+
+/// Creates an empty `GeometryCollection`.
+pub fn GeometryCollection.empty() -> GeometryCollection {
+    GeometryCollection { geometries: [] }
+}
+
+/// Creates a `GeometryCollection` from a vector of geometries.
+pub fn GeometryCollection.new(move geometries: Vec<Geometry>) -> GeometryCollection {
+    GeometryCollection { geometries }
+}
+
+/// Returns `true` if empty or all nested geometries are empty.
+pub fn GeometryCollection.is_empty(gc: GeometryCollection) -> bool {
+    for g in gc.geometries {
+        if !g.is_empty() { return false }
+    }
+    true
+}
+
+/// Bounding `Rect` across all nested geometries, or `.None` if all empty.
+pub fn GeometryCollection.bounding_rect(gc: GeometryCollection) -> Option<Rect> {
+    let acc: Option<Rect> = .None
+    for g in gc.geometries {
+        match g.bounding_rect() {
+            .Some(r) => {
+                acc = match acc {
+                    .Some(prev) => .Some(prev.merge(r)),
+                    .None => .Some(r),
+                }
+            },
+            .None => (),
+        }
+    }
+    acc
+}
+
+/// Unified sum type for all 2D geometries (including `PointEmpty` for OGC WKT `POINT EMPTY`).
+@derive(Eq, Show)
+pub enum Geometry {
+    Point(Point)
+    PointEmpty
+    Line(Line)
+    LineString(LineString)
+    Polygon(Polygon)
+    MultiPoint(MultiPoint)
+    MultiLineString(MultiLineString)
+    MultiPolygon(MultiPolygon)
+    Rect(Rect)
+    GeometryCollection(GeometryCollection)
+}
+
+/// Returns `true` when the geometry contains no coordinates.
+pub fn Geometry.is_empty(g: Geometry) -> bool {
+    match g {
+        .Point(_) => false,
+        .PointEmpty => true,
+        .Line(_) => false,
+        .LineString(ls) => ls.is_empty(),
+        .Polygon(poly) => poly.is_empty(),
+        .MultiPoint(mp) => mp.is_empty(),
+        .MultiLineString(mls) => mls.is_empty(),
+        .MultiPolygon(mp) => mp.is_empty(),
+        .Rect(_) => false,
+        .GeometryCollection(gc) => gc.is_empty(),
+    }
+}
+
+/// Computes the bounding `Rect` of any `Geometry`, or `.None` if empty.
+pub fn Geometry.bounding_rect(g: Geometry) -> Option<Rect> {
+    match g {
+        .Point(p) => .Some(p.bounding_rect()),
+        .PointEmpty => .None,
+        .Line(l) => .Some(l.bounding_rect()),
+        .LineString(ls) => ls.bounding_rect(),
+        .Polygon(poly) => poly.bounding_rect(),
+        .MultiPoint(mp) => mp.bounding_rect(),
+        .MultiLineString(mls) => mls.bounding_rect(),
+        .MultiPolygon(mp) => mp.bounding_rect(),
+        .Rect(r) => .Some(r),
+        .GeometryCollection(gc) => gc.bounding_rect(),
+    }
+}
+
+/// Computes the `Aabb` of any `Geometry` (`Aabb.empty()` if empty).
+pub fn Geometry.aabb(g: Geometry) -> Aabb {
+    match g.bounding_rect() {
+        .Some(r) => r.to_aabb(),
+        .None => Aabb.empty(),
+    }
+}
+
+/// Reason a geometry failed OGC validity checks.
+@derive(Copy, Eq, Show)
+pub enum ValidationError {
+    NonFiniteCoordinate
+    TooFewPoints { found: u64, required: u64 }
+    RingNotClosed
+    SelfIntersectingRing
+    HoleOutsideExterior
+    NestedOrOverlappingHoles
+    EmptyExteriorWithHoles
+}
+
+/// Validates a `LineString` (all coordinates finite; if non-empty, at least 2 distinct points or valid degenerate).
+pub fn LineString.validate(ls: LineString) fails { ValidationError } {
+    for c in ls.coords {
+        if !c.is_finite() { fail .NonFiniteCoordinate }
+    }
+    if ls.coords.len() == 1 {
+        fail .TooFewPoints { found: 1, required: 2 }
+    }
+}
+
+/// Validates a closed linear ring (finite, closed, >= 4 coordinates, no non-adjacent edge self-intersection).
+pub fn validate_ring(ring: LineString) fails { ValidationError } {
+    for c in ring.coords {
+        if !c.is_finite() { fail .NonFiniteCoordinate }
+    }
+    let n = ring.coords.len()
+    if n < 4 {
+        fail .TooFewPoints { found: n, required: 4 }
+    }
+    if ring.coords[0] != ring.coords[n - 1] {
+        fail .RingNotClosed
+    }
+    let seg_count = n - 1
+    for i in 0..seg_count {
+        let a = Line { start: ring.coords[i], end: ring.coords[i + 1] }
+        for j in (i + 2)..seg_count {
+            if i == 0 && j == seg_count - 1 { continue }
+            let b = Line { start: ring.coords[j], end: ring.coords[j + 1] }
+            if intersects_line_line(a, b) {
+                fail .SelfIntersectingRing
+            }
+        }
+    }
+}
+
+/// Validates a `Polygon` according to OGC Simple Feature rules.
+pub fn Polygon.validate(poly: Polygon) fails { ValidationError } {
+    if poly.exterior.is_empty() {
+        if !poly.interiors.is_empty() {
+            fail .EmptyExteriorWithHoles
+        }
+        return
+    }
+    validate_ring(poly.exterior)?
+    for hole in poly.interiors {
+        validate_ring(hole)?
+        // Every hole vertex must not lie outside the exterior ring.
+        for c in hole.coords {
+            if coord_pos_relative_to_ring(c, poly.exterior) is .Outside {
+                fail .HoleOutsideExterior
+            }
+        }
+    }
+    // Check pairwise hole disjointness (no hole strictly inside another or properly crossing).
+    let hlen = poly.interiors.len()
+    for i in 0..hlen {
+        for j in (i + 1)..hlen {
+            let hi = poly.interiors[i]
+            let hj = poly.interiors[j]
+            if coord_pos_relative_to_ring(hi.coords[0], hj) is .Inside
+                || coord_pos_relative_to_ring(hj.coords[0], hi) is .Inside
+            {
+                fail .NestedOrOverlappingHoles
+            }
+            let ni = hi.coords.len() - 1
+            let nj = hj.coords.len() - 1
+            for si in 0..ni {
+                let la = Line { start: hi.coords[si], end: hi.coords[si + 1] }
+                for sj in 0..nj {
+                    let lb = Line { start: hj.coords[sj], end: hj.coords[sj + 1] }
+                    if lines_properly_cross(la, lb) {
+                        fail .NestedOrOverlappingHoles
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` if `poly` passes OGC polygon validation.
+pub fn Polygon.is_valid(poly: Polygon) -> bool {
+    let r = try { poly.validate()? }
+    r.is_ok()
+}

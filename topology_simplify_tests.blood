@@ -1,0 +1,213 @@
+/// Tests for point-in-polygon (concave, holes, edges, vertices), segment/polygon/rect
+/// intersections, containment, closest_point, Euclidean distances, convex hull (including
+/// seeded `std.Tape` properties), Douglas-Peucker, and Visvalingam-Whyatt (standard & preserve).
+namespace geo_rstar
+
+priv fn approx_top(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+test "point_in_polygon concave c-shape holes edges and vertices" {
+    // 4x4 square with 2x2 hole in the center.
+    let holed = Polygon.new(
+        LineString.new([
+            Coord.new(0.0, 0.0),
+            Coord.new(4.0, 0.0),
+            Coord.new(4.0, 4.0),
+            Coord.new(0.0, 4.0),
+            Coord.new(0.0, 0.0),
+        ]),
+        [
+            LineString.new([
+                Coord.new(1.0, 1.0),
+                Coord.new(1.0, 3.0),
+                Coord.new(3.0, 3.0),
+                Coord.new(3.0, 1.0),
+                Coord.new(1.0, 1.0),
+            ]),
+        ],
+    )
+    // Solid ring -> Inside
+    assert point_in_polygon_pos(Point.new(0.5, 2.0), holed) is .Inside
+    assert point_in_polygon(Point.new(0.5, 2.0), holed)
+    assert polygon_covers_point(holed, Point.new(0.5, 2.0))
+    // Strictly inside hole -> Outside
+    assert point_in_polygon_pos(Point.new(2.0, 2.0), holed) is .Outside
+    assert !point_in_polygon(Point.new(2.0, 2.0), holed)
+    assert !polygon_covers_point(holed, Point.new(2.0, 2.0))
+    assert approx_top(point_to_polygon_distance(Coord.new(2.0, 2.0), holed), 1.0, 1.0e-12)
+    // On exterior edge & vertex -> OnBoundary
+    assert point_in_polygon_pos(Point.new(0.0, 2.0), holed) is .OnBoundary
+    assert point_in_polygon_pos(Point.new(4.0, 4.0), holed) is .OnBoundary
+    assert !point_in_polygon(Point.new(0.0, 2.0), holed)
+    assert polygon_covers_point(holed, Point.new(0.0, 2.0))
+    assert point_to_polygon_distance(Coord.new(0.0, 2.0), holed) == 0.0
+    // On hole edge & hole vertex -> OnBoundary
+    assert point_in_polygon_pos(Point.new(1.0, 2.0), holed) is .OnBoundary
+    assert point_in_polygon_pos(Point.new(1.0, 1.0), holed) is .OnBoundary
+    assert !point_in_polygon(Point.new(1.0, 2.0), holed)
+    assert polygon_covers_point(holed, Point.new(1.0, 2.0))
+    // Strictly outside
+    assert point_in_polygon_pos(Point.new(5.0, 2.0), holed) is .Outside
+
+    // Concave "C" shape with horizontal ray hitting concave/convex vertices at y=1 and y=2.
+    let c_poly = Polygon.from_exterior(LineString.new([
+        Coord.new(0.0, 0.0),
+        Coord.new(3.0, 0.0),
+        Coord.new(3.0, 1.0),
+        Coord.new(1.0, 1.0),
+        Coord.new(1.0, 2.0),
+        Coord.new(3.0, 2.0),
+        Coord.new(3.0, 3.0),
+        Coord.new(0.0, 3.0),
+        Coord.new(0.0, 0.0),
+    ]))
+    assert point_in_polygon_pos(Point.new(0.5, 1.0), c_poly) is .Inside
+    assert point_in_polygon_pos(Point.new(0.5, 2.0), c_poly) is .Inside
+    assert point_in_polygon_pos(Point.new(0.5, 1.5), c_poly) is .Inside
+    assert point_in_polygon_pos(Point.new(2.0, 1.5), c_poly) is .Outside
+    assert point_in_polygon_pos(Point.new(2.0, 1.0), c_poly) is .OnBoundary
+    assert point_in_polygon_pos(Point.new(1.0, 1.0), c_poly) is .OnBoundary
+    assert point_in_polygon_pos(Point.new(-1.0, 1.0), c_poly) is .Outside
+}
+
+test "intersections containment closest_point and euclidean distances" {
+    // Segment-segment
+    let s1 = Line.new(Coord.new(0.0, 0.0), Coord.new(4.0, 4.0))
+    let s2 = Line.new(Coord.new(0.0, 4.0), Coord.new(4.0, 0.0))
+    let s3 = Line.new(Coord.new(5.0, 5.0), Coord.new(6.0, 6.0))
+    let s4 = Line.new(Coord.new(2.0, 2.0), Coord.new(6.0, 6.0))
+    assert intersects_line_line(s1, s2)
+    assert !intersects_line_line(s1, s3)
+    assert intersects_line_line(s1, s4) // collinear overlap
+    assert approx_top(line_to_line_distance(s1, s3), 2.0f64.sqrt(), 1.0e-12)
+
+    // Polygon with hole vs inner rect inside hole -> must NOT intersect!
+    let bound = Rect.new(Coord.new(0.0, 0.0), Coord.new(10.0, 10.0))
+    let hole_r = Rect.new(Coord.new(1.0, 1.0), Coord.new(9.0, 9.0))
+    let inner_r = Rect.new(Coord.new(4.0, 4.0), Coord.new(6.0, 6.0))
+    let frame = Polygon.new(bound.to_polygon().exterior.clone(), [hole_r.to_polygon().exterior.clone()])
+    assert !intersects_polygon_rect(frame, inner_r)
+    assert intersects_polygon_rect(frame, hole_r) // shares boundary with hole
+    assert !contains(.Polygon(frame), .Rect(inner_r))
+
+    // Polygon containment
+    let outer = Rect.new(Coord.new(0.0, 0.0), Coord.new(10.0, 10.0)).to_polygon()
+    let inner = Rect.new(Coord.new(2.0, 2.0), Coord.new(8.0, 8.0)).to_polygon()
+    let outer_g = Geometry.Polygon(outer)
+    let inner_g = Geometry.Polygon(inner)
+    assert contains(outer_g, inner_g)
+    assert !contains(inner_g, outer_g)
+
+    // Closest point on line & overflow-safe extreme coordinate test (georust/geo #1606).
+    let horiz = Line.new(Coord.new(-50.0, 0.0), Coord.new(50.0, 0.0))
+    assert closest_point_on_line(horiz, Point.new(0.0, 100.0)) == .SinglePoint(Point.new(0.0, 0.0))
+    assert closest_point_on_line(horiz, Point.new(10.0, 0.0)) == .Intersection(Point.new(10.0, 0.0))
+    assert closest_point_on_line(horiz, Point.new(80.0, 5.0)) == .SinglePoint(Point.new(50.0, 0.0))
+
+    let extreme = Line.new(Coord.new(0.0, -8.988465674311469e307), Coord.new(3.0, -0.0))
+    assert approx_top(point_to_line_distance(Coord.new(0.0, 0.0), extreme), 3.0, 1.0e-12)
+}
+
+test "convex_hull basic and seeded property invariants" (seed: u64, mut t: std.Tape) {
+    let n: u64 = 3 + t.pick(40)
+    let pts: Vec<Coord> = Vec.with_capacity<Coord>(n)
+    for _: u64 in 0..n {
+        let ix = t.pick(200).to_i64() - 100
+        let iy = t.pick(200).to_i64() - 100
+        pts.push(Coord.new(ix.to_f64() * 0.25, iy.to_f64() * 0.25))
+    }
+    let hull = convex_hull_coords(pts.view_of())
+    assert hull.exterior.is_closed()
+    assert ring_signed_area(hull.exterior) >= 0.0
+
+    // Every input point must be covered by the hull (Inside or OnBoundary).
+    for c in pts {
+        if hull.exterior.len() >= 4 && ring_signed_area(hull.exterior) > 0.0 {
+            assert polygon_covers_point(hull, c.to_point())
+        }
+    }
+
+    // Every consecutive triple of distinct hull vertices must be strictly CounterClockwise.
+    let m = hull.exterior.len()
+    if m >= 4 && ring_signed_area(hull.exterior) > 0.0 {
+        let verts = m - 1
+        for i in 0..verts {
+            let a = hull.exterior.coords[i]
+            let b = hull.exterior.coords[(i + 1) % verts]
+            let c = hull.exterior.coords[(i + 2) % verts]
+            assert orient2d(a, b, c) is .CounterClockwise
+        }
+    }
+}
+
+test "simplify douglas-peucker and visvalingam-whyatt upstream vectors" {
+    // Upstream georust/geo RDP vector
+    let ls = LineString.new([
+        Coord.new(0.0, 0.0),
+        Coord.new(5.0, 4.0),
+        Coord.new(11.0, 5.5),
+        Coord.new(17.3, 3.2),
+        Coord.new(27.8, 0.1),
+    ])
+    assert simplify_rdp_linestring_idx(ls, 1.0) == [0u64, 1u64, 2u64, 4u64]
+    assert simplify_rdp_linestring(ls, 30.0) == LineString.new([Coord.new(0.0, 0.0), Coord.new(27.8, 0.1)])
+    assert simplify_rdp_linestring(ls, -1.0) == ls
+
+    // Upstream georust/geo #1606 extreme-coordinate RDP regression
+    let far = LineString.new([
+        Coord.new(0.0, -8.988465674311469e307),
+        Coord.new(0.0, 0.0),
+        Coord.new(3.0, -0.0),
+    ])
+    assert simplify_rdp_linestring(far, 2.0) == far
+
+    // Polygon simplification preserves minimum 4 coordinates
+    let poly = Polygon.from_exterior(LineString.new([
+        Coord.new(0.0, 0.0),
+        Coord.new(0.0, 10.0),
+        Coord.new(5.0, 11.0),
+        Coord.new(10.0, 10.0),
+        Coord.new(10.0, 0.0),
+        Coord.new(0.0, 0.0),
+    ]))
+    let simp_poly = simplify_rdp_polygon(poly, 2.0)
+    assert simp_poly.exterior.len() == 5
+    assert simp_poly.exterior.is_closed()
+
+    // Upstream georust/geo Visvalingam-Whyatt vector
+    let vw_ls = LineString.new([
+        Coord.new(5.0, 2.0),
+        Coord.new(3.0, 8.0),
+        Coord.new(6.0, 20.0),
+        Coord.new(7.0, 25.0),
+        Coord.new(10.0, 10.0),
+    ])
+    assert simplify_vw_linestring_idx(vw_ls, 30.0) == [0u64, 3u64, 4u64]
+    assert simplify_vw_linestring(vw_ls, 30.0) == LineString.new([
+        Coord.new(5.0, 2.0),
+        Coord.new(7.0, 25.0),
+        Coord.new(10.0, 10.0),
+    ])
+
+    // Upstream georust/geo topology-preserving Visvalingam-Whyatt (backed by our RTree!)
+    let vwp_ls = LineString.new([
+        Coord.new(10.0, 60.0),
+        Coord.new(135.0, 68.0),
+        Coord.new(94.0, 48.0),
+        Coord.new(126.0, 31.0),
+        Coord.new(280.0, 19.0),
+        Coord.new(117.0, 48.0),
+        Coord.new(300.0, 40.0),
+        Coord.new(301.0, 10.0),
+    ])
+    let vwp_out = simplify_vw_preserve_linestring(vwp_ls, 668.6)
+    assert vwp_out == LineString.new([
+        Coord.new(10.0, 60.0),
+        Coord.new(126.0, 31.0),
+        Coord.new(280.0, 19.0),
+        Coord.new(117.0, 48.0),
+        Coord.new(300.0, 40.0),
+        Coord.new(301.0, 10.0),
+    ])
+}

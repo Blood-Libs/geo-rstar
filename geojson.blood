@@ -1,0 +1,601 @@
+/// GeoJSON (RFC 7946) parser and serializer using only Blood's `std.json`.
+/// Supports all 7 geometry types (`Point`, `MultiPoint`, `LineString`, `MultiLineString`,
+/// `Polygon`, `MultiPolygon`, `GeometryCollection`), `Feature` (with `id`, `properties`, `bbox`),
+/// and `FeatureCollection` (with `bbox`).
+namespace geo_rstar
+
+/// RFC 7946 §3.2 Feature identifier (JSON string or JSON number).
+@derive(Eq, Show)
+pub enum FeatureId {
+    Str(str)
+    Int(i64)
+    Float(f64)
+}
+
+/// RFC 7946 §3.2 Feature object.
+@derive(Eq, Show)
+pub struct Feature {
+    pub id: Option<FeatureId> = .None
+    pub geometry: Option<Geometry> = .None
+    pub properties: Option<std.json.Value> = .None
+    pub bbox: Option<Vec<f64>> = .None
+}
+
+/// RFC 7946 §3.3 FeatureCollection object.
+@derive(Eq, Show)
+pub struct FeatureCollection {
+    pub features: Vec<Feature>
+    pub bbox: Option<Vec<f64>> = .None
+}
+
+/// Top-level RFC 7946 GeoJSON object.
+@derive(Eq, Show)
+pub enum GeoJson {
+    Geometry { geometry: Geometry, bbox: Option<Vec<f64>> }
+    Feature(Feature)
+    FeatureCollection(FeatureCollection)
+}
+
+/// Errors produced when decoding invalid GeoJSON (RFC 7946) text or JSON values.
+@derive(Eq, Show)
+pub enum GeoJsonError {
+    JsonSyntax { message: str, at: u64 }
+    InvalidType { message: str }
+    MissingField { field: str }
+    InvalidCoordinates { message: str }
+    InvalidBbox { message: str }
+    InvalidFeature { message: str }
+}
+
+/// Computes a 2D RFC 7946 bounding box `[min_x, min_y, max_x, max_y]` for a `Geometry`.
+pub fn compute_bbox_geometry(g: Geometry) -> Option<Vec<f64>> {
+    match g.bounding_rect() {
+        .Some(r) => .Some([r.min.x, r.min.y, r.max.x, r.max.y]),
+        .None => .None,
+    }
+}
+
+/// Computes a 2D RFC 7946 bounding box `[min_x, min_y, max_x, max_y]` for a `FeatureCollection`.
+pub fn compute_bbox_feature_collection(fc: FeatureCollection) -> Option<Vec<f64>> {
+    let acc: Option<Rect> = .None
+    for f in fc.features {
+        if f.geometry is .Some(g) {
+            if g.bounding_rect() is .Some(r) {
+                acc = match acc {
+                    .Some(prev) => .Some(prev.merge(r)),
+                    .None => .Some(r),
+                }
+            }
+        }
+    }
+    match acc {
+        .Some(r) => .Some([r.min.x, r.min.y, r.max.x, r.max.y]),
+        .None => .None,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Parsing (RFC 7946)
+// -----------------------------------------------------------------------------
+
+priv fn parse_position(val: std.json.Value) -> Coord fails { GeoJsonError } {
+    if !val.is_array() {
+        fail .InvalidCoordinates { message: "position must be a JSON array" }
+    }
+    let n = val.len()
+    if n < 2 {
+        fail .InvalidCoordinates { message: "position must have at least 2 numbers" }
+    }
+    let x = match val.at_view(0) {
+        .Some(v) => match v.as_f64() {
+            .Some(f) => f,
+            .None => fail .InvalidCoordinates { message: "longitude must be a finite number" },
+        },
+        .None => fail .InvalidCoordinates { message: "missing longitude" },
+    }
+    let y = match val.at_view(1) {
+        .Some(v) => match v.as_f64() {
+            .Some(f) => f,
+            .None => fail .InvalidCoordinates { message: "latitude must be a finite number" },
+        },
+        .None => fail .InvalidCoordinates { message: "missing latitude" },
+    }
+    // Validate optional elevation / extra coordinates are finite numbers too.
+    for i in 2..n {
+        let ok = match val.at_view(i) {
+            .Some(v) => v.as_f64() is .Some(_),
+            .None => false,
+        }
+        if !ok {
+            fail .InvalidCoordinates { message: "extra position coordinate must be a finite number" }
+        }
+    }
+    Coord { x, y }
+}
+
+priv fn parse_positions_array(val: std.json.Value) -> Vec<Coord> fails { GeoJsonError } {
+    if !val.is_array() {
+        fail .InvalidCoordinates { message: "expected array of positions" }
+    }
+    let n = val.len()
+    let out: Vec<Coord> = Vec.with_capacity<Coord>(n)
+    for i in 0..n {
+        match val.at_view(i) {
+            .Some(elem) => out.push(parse_position(elem)?),
+            .None => fail .InvalidCoordinates { message: "missing position element" },
+        }
+    }
+    out
+}
+
+priv fn parse_linear_ring(val: std.json.Value) -> LineString fails { GeoJsonError } {
+    let coords = parse_positions_array(val)?
+    let n = coords.len()
+    if n < 4 {
+        fail .InvalidCoordinates { message: "linear ring must have at least 4 positions" }
+    }
+    if coords[0] != coords[n - 1] {
+        fail .InvalidCoordinates { message: "linear ring first and last positions must be identical" }
+    }
+    LineString { coords: move coords }
+}
+
+priv fn parse_polygon_coords(val: std.json.Value) -> Polygon fails { GeoJsonError } {
+    if !val.is_array() {
+        fail .InvalidCoordinates { message: "polygon coordinates must be an array of linear rings" }
+    }
+    let n = val.len()
+    if n == 0 {
+        return Polygon.empty()
+    }
+    let ext = match val.at_view(0) {
+        .Some(r) => parse_linear_ring(r)?,
+        .None => fail .InvalidCoordinates { message: "missing exterior ring" },
+    }
+    let holes: Vec<LineString> = Vec.with_capacity<LineString>(n - 1)
+    for i in 1..n {
+        match val.at_view(i) {
+            .Some(r) => holes.push(parse_linear_ring(r)?),
+            .None => fail .InvalidCoordinates { message: "missing interior ring" },
+        }
+    }
+    Polygon { exterior: move ext, interiors: move holes }
+}
+
+priv fn parse_optional_bbox(obj: std.json.Value) -> Option<Vec<f64>> fails { GeoJsonError } {
+    match obj.get_view("bbox") {
+        .None => .None,
+        .Some(v) => {
+            if v.is_null() { return .None }
+            if !v.is_array() {
+                fail .InvalidBbox { message: "bbox must be an array of numbers" }
+            }
+            let n = v.len()
+            if n < 4 || (n % 2) != 0 {
+                fail .InvalidBbox { message: "bbox must have an even length >= 4 (e.g. 4 or 6)" }
+            }
+            let out: Vec<f64> = Vec.with_capacity<f64>(n)
+            for i in 0..n {
+                match v.at_view(i) {
+                    .Some(elem) => match elem.as_f64() {
+                        .Some(num) => out.push(num),
+                        .None => fail .InvalidBbox { message: "bbox elements must be finite numbers" },
+                    },
+                    .None => fail .InvalidBbox { message: "missing bbox element" },
+                }
+            }
+            .Some(move out)
+        },
+    }
+}
+
+priv fn require_field(obj: std.json.Value, key: str) -> view std.json.Value fails { GeoJsonError } {
+    match obj.get_view(key) {
+        .Some(v) => v,
+        .None => fail .MissingField { field: key.clone() },
+    }
+}
+
+/// Decodes a GeoJSON Geometry object from a `std.json.Value`.
+pub fn geometry_from_json_value(val: std.json.Value) -> Geometry fails { GeoJsonError } {
+    if !val.is_object() {
+        fail .InvalidType { message: "GeoJSON geometry must be a JSON object" }
+    }
+    let ty_val = require_field(val, "type")?
+    let ty = match ty_val.as_str_view() {
+        .Some(s) => s,
+        .None => fail .InvalidType { message: "GeoJSON `type` must be a string" },
+    }
+
+    if ty == "Point" {
+        let cv = require_field(val, "coordinates")?
+        if !cv.is_array() {
+            fail .InvalidCoordinates { message: "Point coordinates must be an array" }
+        }
+        if cv.len() == 0 {
+            return .PointEmpty
+        }
+        let c = parse_position(cv)?
+        return .Point(c.to_point())
+    }
+    if ty == "MultiPoint" {
+        let cv = require_field(val, "coordinates")?
+        let coords = parse_positions_array(cv)?
+        let pts: Vec<Point> = Vec.with_capacity<Point>(coords.len())
+        for c in coords { pts.push(c.to_point()) }
+        return .MultiPoint(MultiPoint { points: move pts })
+    }
+    if ty == "LineString" {
+        let cv = require_field(val, "coordinates")?
+        let coords = parse_positions_array(cv)?
+        if coords.len() == 1 {
+            fail .InvalidCoordinates { message: "LineString must have 0 or >= 2 positions" }
+        }
+        return .LineString(LineString { coords: move coords })
+    }
+    if ty == "MultiLineString" {
+        let cv = require_field(val, "coordinates")?
+        if !cv.is_array() {
+            fail .InvalidCoordinates { message: "MultiLineString coordinates must be an array" }
+        }
+        let n = cv.len()
+        let lines: Vec<LineString> = Vec.with_capacity<LineString>(n)
+        for i in 0..n {
+            match cv.at_view(i) {
+                .Some(elem) => {
+                    let coords = parse_positions_array(elem)?
+                    if coords.len() == 1 {
+                        fail .InvalidCoordinates { message: "LineString in MultiLineString must have 0 or >= 2 positions" }
+                    }
+                    lines.push(LineString { coords: move coords })
+                },
+                .None => fail .InvalidCoordinates { message: "missing LineString element" },
+            }
+        }
+        return .MultiLineString(MultiLineString { lines: move lines })
+    }
+    if ty == "Polygon" {
+        let cv = require_field(val, "coordinates")?
+        return .Polygon(parse_polygon_coords(cv)?)
+    }
+    if ty == "MultiPolygon" {
+        let cv = require_field(val, "coordinates")?
+        if !cv.is_array() {
+            fail .InvalidCoordinates { message: "MultiPolygon coordinates must be an array" }
+        }
+        let n = cv.len()
+        let polys: Vec<Polygon> = Vec.with_capacity<Polygon>(n)
+        for i in 0..n {
+            match cv.at_view(i) {
+                .Some(elem) => polys.push(parse_polygon_coords(elem)?),
+                .None => fail .InvalidCoordinates { message: "missing Polygon element" },
+            }
+        }
+        return .MultiPolygon(MultiPolygon { polygons: move polys })
+    }
+    if ty == "GeometryCollection" {
+        let gv = require_field(val, "geometries")?
+        if !gv.is_array() {
+            fail .InvalidCoordinates { message: "GeometryCollection `geometries` must be an array" }
+        }
+        let n = gv.len()
+        let geoms: Vec<Geometry> = Vec.with_capacity<Geometry>(n)
+        for i in 0..n {
+            match gv.at_view(i) {
+                .Some(elem) => geoms.push(geometry_from_json_value(elem)?),
+                .None => fail .InvalidCoordinates { message: "missing geometry element" },
+            }
+        }
+        return .GeometryCollection(GeometryCollection { geometries: move geoms })
+    }
+    fail .InvalidType { message: "unsupported GeoJSON geometry type: $ty" }
+}
+
+priv fn parse_feature_value(val: std.json.Value) -> Feature fails { GeoJsonError } {
+    if !val.is_object() {
+        fail .InvalidFeature { message: "Feature must be a JSON object" }
+    }
+    let ty_val = require_field(val, "type")?
+    let ty = match ty_val.as_str_view() {
+        .Some(s) => s,
+        .None => fail .InvalidFeature { message: "Feature `type` must be a string" },
+    }
+    if ty != "Feature" {
+        fail .InvalidFeature { message: "expected type `Feature`, found `$ty`" }
+    }
+
+    let id: Option<FeatureId> = match val.get_view("id") {
+        .None => .None,
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else if v.as_str_view() is .Some(s) {
+                .Some(.Str(s.to_owned()))
+            } else if v.as_i64() is .Some(i) {
+                .Some(.Int(i))
+            } else if v.as_f64() is .Some(f) {
+                .Some(.Float(f))
+            } else {
+                fail .InvalidFeature { message: "Feature `id` must be a string or number" }
+            }
+        },
+    }
+
+    let geom_val = require_field(val, "geometry")?
+    let geometry: Option<Geometry> = if geom_val.is_null() {
+        .None
+    } else {
+        .Some(geometry_from_json_value(geom_val)?)
+    }
+
+    let props_val = require_field(val, "properties")?
+    let properties: Option<std.json.Value> = if props_val.is_null() {
+        .None
+    } else if props_val.is_object() {
+        .Some(props_val.to_owned())
+    } else {
+        fail .InvalidFeature { message: "Feature `properties` must be a JSON object or null" }
+    }
+
+    let bbox = parse_optional_bbox(val)?
+    Feature { id: move id, geometry: move geometry, properties: move properties, bbox: move bbox }
+}
+
+/// Decodes any RFC 7946 `GeoJson` object (`Geometry`, `Feature`, or `FeatureCollection`)
+/// from an already-parsed `std.json.Value`.
+pub fn geojson_from_value(val: std.json.Value) -> GeoJson fails { GeoJsonError } {
+    if !val.is_object() {
+        fail .InvalidType { message: "GeoJSON root must be a JSON object" }
+    }
+    let ty_val = require_field(val, "type")?
+    let ty = match ty_val.as_str_view() {
+        .Some(s) => s,
+        .None => fail .InvalidType { message: "GeoJSON `type` must be a string" },
+    }
+    if ty == "Feature" {
+        return .Feature(parse_feature_value(val)?)
+    }
+    if ty == "FeatureCollection" {
+        let fv = require_field(val, "features")?
+        if !fv.is_array() {
+            fail .InvalidFeature { message: "FeatureCollection `features` must be an array" }
+        }
+        let n = fv.len()
+        let features: Vec<Feature> = Vec.with_capacity<Feature>(n)
+        for i in 0..n {
+            match fv.at_view(i) {
+                .Some(elem) => features.push(parse_feature_value(elem)?),
+                .None => fail .InvalidFeature { message: "missing feature element" },
+            }
+        }
+        let bbox = parse_optional_bbox(val)?
+        return .FeatureCollection(FeatureCollection { features: move features, bbox: move bbox })
+    }
+    let geom = geometry_from_json_value(val)?
+    let bbox = parse_optional_bbox(val)?
+    .Geometry { geometry: move geom, bbox: move bbox }
+}
+
+/// Parses RFC 7946 GeoJSON text into a `GeoJson` value.
+pub fn parse_geojson(text: str) -> GeoJson fails { GeoJsonError } {
+    let val = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { at, expected, found, .. } => {
+            fail .JsonSyntax { message: "expected $expected, found $found", at }
+        },
+    }
+    geojson_from_value(val)?
+}
+
+/// Parses RFC 7946 GeoJSON text directly into a `Geometry`.
+pub fn parse_geojson_geometry(text: str) -> Geometry fails { GeoJsonError } {
+    let val = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { at, expected, found, .. } => {
+            fail .JsonSyntax { message: "expected $expected, found $found", at }
+        },
+    }
+    geometry_from_json_value(val)?
+}
+
+// -----------------------------------------------------------------------------
+// Serialization (RFC 7946) via `std.json.Writer`
+// -----------------------------------------------------------------------------
+
+priv fn write_coord_json(mut w: std.json.Writer, c: Coord) {
+    w.begin_array()
+    w.f64(c.x)
+    w.f64(c.y)
+    w.end_array()
+}
+
+priv fn write_coords_array_json(mut w: std.json.Writer, coords: [Coord]) {
+    w.begin_array()
+    for c in coords {
+        write_coord_json(mut w, c)
+    }
+    w.end_array()
+}
+
+priv fn write_polygon_coords_json(mut w: std.json.Writer, poly: Polygon) {
+    w.begin_array()
+    if !poly.is_empty() {
+        write_coords_array_json(mut w, poly.exterior.coords.view_of())
+        for hole in poly.interiors {
+            write_coords_array_json(mut w, hole.coords.view_of())
+        }
+    }
+    w.end_array()
+}
+
+priv fn write_bbox_field_json(mut w: std.json.Writer, bbox: Option<Vec<f64>>) {
+    if bbox is .Some(nums) {
+        w.key("bbox")
+        w.begin_array()
+        for v in nums {
+            w.f64(v)
+        }
+        w.end_array()
+    }
+}
+
+priv fn write_geometry_json(mut w: std.json.Writer, g: Geometry, bbox: Option<Vec<f64>>) {
+    w.begin_object()
+    match g {
+        .Point(p) => {
+            w.field_str("type", "Point")
+            write_bbox_field_json(mut w, bbox)
+            w.key("coordinates")
+            write_coord_json(mut w, p.coord())
+        },
+        .PointEmpty => {
+            w.field_str("type", "Point")
+            write_bbox_field_json(mut w, bbox)
+            w.key("coordinates")
+            w.begin_array()
+            w.end_array()
+        },
+        .Line(l) => {
+            w.field_str("type", "LineString")
+            write_bbox_field_json(mut w, bbox)
+            w.key("coordinates")
+            w.begin_array()
+            write_coord_json(mut w, l.start)
+            write_coord_json(mut w, l.end)
+            w.end_array()
+        },
+        .LineString(ls) => {
+            w.field_str("type", "LineString")
+            write_bbox_field_json(mut w, bbox)
+            w.key("coordinates")
+            write_coords_array_json(mut w, ls.coords.view_of())
+        },
+        .Polygon(poly) => {
+            w.field_str("type", "Polygon")
+            write_bbox_field_json(mut w, bbox)
+            w.key("coordinates")
+            write_polygon_coords_json(mut w, poly)
+        },
+        .Rect(r) => {
+            w.field_str("type", "Polygon")
+            write_bbox_field_json(mut w, bbox)
+            w.key("coordinates")
+            write_polygon_coords_json(mut w, r.to_polygon())
+        },
+        .MultiPoint(mp) => {
+            w.field_str("type", "MultiPoint")
+            write_bbox_field_json(mut w, bbox)
+            w.key("coordinates")
+            w.begin_array()
+            for p in mp.points {
+                write_coord_json(mut w, p.coord())
+            }
+            w.end_array()
+        },
+        .MultiLineString(mls) => {
+            w.field_str("type", "MultiLineString")
+            write_bbox_field_json(mut w, bbox)
+            w.key("coordinates")
+            w.begin_array()
+            for ls in mls.lines {
+                write_coords_array_json(mut w, ls.coords.view_of())
+            }
+            w.end_array()
+        },
+        .MultiPolygon(mp) => {
+            w.field_str("type", "MultiPolygon")
+            write_bbox_field_json(mut w, bbox)
+            w.key("coordinates")
+            w.begin_array()
+            for poly in mp.polygons {
+                write_polygon_coords_json(mut w, poly)
+            }
+            w.end_array()
+        },
+        .GeometryCollection(gc) => {
+            w.field_str("type", "GeometryCollection")
+            write_bbox_field_json(mut w, bbox)
+            w.key("geometries")
+            w.begin_array()
+            for child in gc.geometries {
+                write_geometry_json(mut w, child, .None)
+            }
+            w.end_array()
+        },
+    }
+    w.end_object()
+}
+
+priv fn write_feature_json(mut w: std.json.Writer, f: Feature) {
+    w.begin_object()
+    w.field_str("type", "Feature")
+    if f.id is .Some(fid) {
+        match fid {
+            .Str(s) => w.field_str("id", s),
+            .Int(i) => w.field_i64("id", i),
+            .Float(fl) => w.field_f64("id", fl),
+        }
+    }
+    write_bbox_field_json(mut w, f.bbox)
+    w.key("geometry")
+    match f.geometry {
+        .Some(g) => write_geometry_json(mut w, g, .None),
+        .None => w.null(),
+    }
+    w.key("properties")
+    match f.properties {
+        .Some(props) => w.value<std.json.Value>(props),
+        .None => w.null(),
+    }
+    w.end_object()
+}
+
+/// Serializes any `GeoJson` value to compact RFC 7946 JSON text.
+pub fn to_geojson(gj: GeoJson) -> str {
+    let w = std.json.Writer.new()
+    match gj {
+        .Geometry { geometry, bbox } => write_geometry_json(mut w, geometry, bbox),
+        .Feature(f) => write_feature_json(mut w, f),
+        .FeatureCollection(fc) => {
+            w.begin_object()
+            w.field_str("type", "FeatureCollection")
+            write_bbox_field_json(mut w, fc.bbox)
+            w.key("features")
+            w.begin_array()
+            for f in fc.features {
+                write_feature_json(mut w, f)
+            }
+            w.end_array()
+            w.end_object()
+        },
+    }
+    w.finish()
+}
+
+/// Serializes a `Geometry` directly to compact RFC 7946 GeoJSON text.
+pub fn geometry_to_geojson(g: Geometry) -> str {
+    let w = std.json.Writer.new()
+    write_geometry_json(mut w, g, .None)
+    w.finish()
+}
+
+/// Serializes a `Feature` directly to compact RFC 7946 GeoJSON text.
+pub fn feature_to_geojson(f: Feature) -> str {
+    let w = std.json.Writer.new()
+    write_feature_json(mut w, f)
+    w.finish()
+}
+
+/// Serializes a `FeatureCollection` directly to compact RFC 7946 GeoJSON text.
+pub fn feature_collection_to_geojson(fc: FeatureCollection) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "FeatureCollection")
+    write_bbox_field_json(mut w, fc.bbox)
+    w.key("features")
+    w.begin_array()
+    for f in fc.features {
+        write_feature_json(mut w, f)
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}

@@ -1,0 +1,9 @@
+/// `geo_rstar`: pure-Blood 2D geospatial library and R*-tree spatial index,
+/// inspired by `georust/geo` and `georust/rstar`.
+/// `caps: []`, zero `unsafe`, zero I/O, native and `wasm32-unknown-unknown` compatible.
+Package {
+    name: "geo_rstar"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

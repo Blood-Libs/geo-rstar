@@ -1,0 +1,242 @@
+/// Comprehensive R*-tree test suite:
+/// - STR bulk loading vs dynamic R*-tree incremental insertion (reinsertion + Beckmann splits)
+/// - Exact brute-force parity for envelope queries, radius queries, and k-NN across hundreds of
+///   seeded points via `std.Tape`
+/// - Proof of sub-linear k-NN node expansion (min-heap priority queue, no linear scan)
+/// - Removal, mixed insert/remove cycles, non-point geometries, `GeomWithData`, `-0.0` & `NaN`.
+namespace geo_rstar
+
+priv fn approx_rt(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+test "rtree str bulk_load vs incremental invariants across tricky sizes" {
+    let sizes: Vec<u64> = [0, 1, 2, 3, 6, 7, 13, 25, 27, 50, 97, 111, 250]
+    for sz in sizes {
+        let pts: Vec<Point> = Vec.with_capacity<Point>(sz)
+        for i in 0..sz {
+            let x = ((i * 73 + 19) % 1000).to_f64() * 0.1 - 50.0
+            let y = ((i * 137 + 41) % 1000).to_f64() * 0.1 - 50.0
+            pts.push(Point.new(x, y))
+        }
+        let bulk = RTree.bulk_load<Point>(pts.clone())
+        assert bulk.size() == sz
+        assert bulk.check_invariants()
+
+        let inc = RTree.new<Point>()
+        for p in pts {
+            inc.insert(p)
+        }
+        assert inc.size() == sz
+        assert inc.check_invariants()
+        if sz >= 50 {
+            assert bulk.height() >= 2
+            assert inc.height() >= 2
+        }
+    }
+}
+
+test "rtree exact parity against brute force on seeded point clouds" (seed: u64, mut t: std.Tape) {
+    // Generate 160 deterministic points per seed (8 seeds * 160 = 1,280 total points tested!).
+    let n: u64 = 160
+    let pts: Vec<GeomWithData<Point, u64>> = Vec.with_capacity<GeomWithData<Point, u64>>(n)
+    for i in 0..n {
+        let x = (t.pick(4000).to_i64() - 2000).to_f64() * 0.05
+        let y = (t.pick(4000).to_i64() - 2000).to_f64() * 0.05
+        pts.push(GeomWithData.new<Point, u64>(Point.new(x, y), i))
+    }
+
+    let bulk_tree = RTree.bulk_load<GeomWithData<Point, u64>>(pts.clone())
+    let dyn_tree = RTree.new<GeomWithData<Point, u64>>()
+    for item in pts {
+        dyn_tree.insert(item)
+    }
+
+    assert bulk_tree.size() == n
+    assert dyn_tree.size() == n
+    assert bulk_tree.check_invariants()
+    assert dyn_tree.check_invariants()
+
+    // Test 6 queries per seed: envelope, radius, 1-NN, and k-NN (k = 1, 7, 25).
+    for _: u64 in 0..6 {
+        let qx = (t.pick(4000).to_i64() - 2000).to_f64() * 0.05
+        let qy = (t.pick(4000).to_i64() - 2000).to_f64() * 0.05
+        let q = Coord.new(qx, qy)
+        let hw = (t.pick(500) + 50).to_f64() * 0.05
+        let hh = (t.pick(500) + 50).to_f64() * 0.05
+        let env = Aabb.from_bounds(qx - hw, qy - hh, qx + hw, qy + hh)
+
+        // 1. Envelope query exact parity
+        let bf_env: Vec<u64> = []
+        for item in pts {
+            if env.contains_point(item.geom.coord()) { bf_env.push(item.data) }
+        }
+        bf_env.sort_unstable()
+
+        let bulk_env_items = bulk_tree.locate_in_envelope(env)
+        let bulk_env: Vec<u64> = Vec.with_capacity<u64>(bulk_env_items.len())
+        for item in bulk_env_items { bulk_env.push(item.data) }
+        bulk_env.sort_unstable()
+        assert bulk_env == bf_env
+
+        let dyn_env_items = dyn_tree.locate_in_envelope_intersecting(env)
+        let dyn_env: Vec<u64> = Vec.with_capacity<u64>(dyn_env_items.len())
+        for item in dyn_env_items { dyn_env.push(item.data) }
+        dyn_env.sort_unstable()
+        assert dyn_env == bf_env
+
+        // 2. Radius query (`locate_within_distance`) exact parity
+        let r2 = hw * hw
+        let bf_rad: Vec<u64> = []
+        for item in pts {
+            if euclidean_distance_sq_coord(item.geom.coord(), q) <= r2 {
+                bf_rad.push(item.data)
+            }
+        }
+        bf_rad.sort_unstable()
+
+        let bulk_rad_items = bulk_tree.locate_within_distance(q, r2)
+        let bulk_rad: Vec<u64> = Vec.with_capacity<u64>(bulk_rad_items.len())
+        for item in bulk_rad_items { bulk_rad.push(item.data) }
+        bulk_rad.sort_unstable()
+        assert bulk_rad == bf_rad
+
+        let dyn_rad_items = dyn_tree.locate_within_distance(q, r2)
+        let dyn_rad: Vec<u64> = Vec.with_capacity<u64>(dyn_rad_items.len())
+        for item in dyn_rad_items { dyn_rad.push(item.data) }
+        dyn_rad.sort_unstable()
+        assert dyn_rad == bf_rad
+
+        // 3. Exact k-NN distance sequence parity against sorted brute force
+        let bf_dists: Vec<f64> = Vec.with_capacity<f64>(n)
+        for item in pts {
+            bf_dists.push(euclidean_distance_sq_coord(item.geom.coord(), q))
+        }
+        bf_dists.sort_unstable()
+
+        // 1-NN with minimax pruning
+        let (_, bulk_nn1_d2) = bulk_tree.nearest_neighbor_with_distance_2(q) ?? (pts[0], -1.0)
+        let (_, dyn_nn1_d2) = dyn_tree.nearest_neighbor_with_distance_2(q) ?? (pts[0], -1.0)
+        assert approx_rt(bulk_nn1_d2, bf_dists[0], 1.0e-12)
+        assert approx_rt(dyn_nn1_d2, bf_dists[0], 1.0e-12)
+
+        // k = 7 and k = 25 exact non-decreasing distance parity
+        for k in [7u64, 25u64] {
+            let bulk_knn = bulk_tree.nearest_neighbors_k_with_distance_2(q, k)
+            let dyn_knn = dyn_tree.nearest_neighbors_k_with_distance_2(q, k)
+            assert bulk_knn.len() == k
+            assert dyn_knn.len() == k
+            for j in 0..k {
+                let (b_item, b_d2) = bulk_knn[j]
+                let (d_item, d_d2) = dyn_knn[j]
+                assert approx_rt(b_d2, euclidean_distance_sq_coord(b_item.geom.coord(), q), 1.0e-12)
+                assert approx_rt(d_d2, euclidean_distance_sq_coord(d_item.geom.coord(), q), 1.0e-12)
+                assert approx_rt(b_d2, bf_dists[j], 1.0e-12)
+                assert approx_rt(d_d2, bf_dists[j], 1.0e-12)
+            }
+        }
+    }
+}
+
+test "rtree knn min-heap visits sub-linear nodes on 500 points" {
+    let pts: Vec<Point> = Vec.with_capacity<Point>(500)
+    // Deterministic 20x25 grid spread over [0, 1000] x [0, 1250].
+    for gx in 0..20u64 {
+        for gy in 0..25u64 {
+            pts.push(Point.new(gx.to_f64() * 50.0, gy.to_f64() * 50.0))
+        }
+    }
+    let tree = RTree.bulk_load<Point>(move pts)
+    assert tree.size() == 500
+    assert tree.check_invariants()
+
+    let (res, nodes_visited) = tree.nearest_neighbors_k_stats(Coord.new(503.0, 604.0), 5)
+    assert res.len() == 5
+    let (closest, d2) = res[0]
+    assert closest == Point.new(500.0, 600.0)
+    assert approx_rt(d2, 25.0, 1.0e-12)
+    // Must prune aggressively: 500 points have ~100+ internal nodes, k=5 should visit < 20 nodes!
+    assert nodes_visited < 25
+}
+
+test "rtree dynamic removal and insert-remove cycles" {
+    let initial: Vec<Point> = Vec.with_capacity<Point>(150)
+    let replacement: Vec<Point> = Vec.with_capacity<Point>(150)
+    for i in 0..150u64 {
+        let x = ((i * 31 + 7) % 150).to_f64()
+        let y = ((i * 53 + 13) % 150).to_f64()
+        initial.push(Point.new(x, y))
+        replacement.push(Point.new(x + 200.0, y + 200.0))
+    }
+
+    let tree = RTree.bulk_load<Point>(initial.clone())
+    assert tree.check_invariants()
+
+    for i in 0..150u64 {
+        let removed = tree.remove(initial[i])
+        assert removed == .Some(initial[i])
+        assert tree.remove(initial[i]) is .None
+        tree.insert(replacement[i])
+    }
+    assert tree.size() == 150
+    assert tree.check_invariants()
+
+    for p in initial { assert !tree.contains(p) }
+    for p in replacement { assert tree.contains(p) }
+
+    for p in replacement {
+        assert tree.remove_at_point(p.coord()) == .Some(p)
+    }
+    assert tree.is_empty()
+    assert tree.height() == 0
+    assert tree.check_invariants()
+}
+
+test "rtree non-point geometries signed zero and nan resilience" {
+    // Index line segments and rects.
+    let segs: Vec<Line> = [
+        Line.new(Coord.new(0.0, 0.0), Coord.new(10.0, 0.0)),
+        Line.new(Coord.new(0.0, 10.0), Coord.new(10.0, 10.0)),
+        Line.new(Coord.new(20.0, 20.0), Coord.new(30.0, 20.0)),
+    ]
+    let seg_tree = RTree.bulk_load<Line>(move segs)
+    assert seg_tree.check_invariants()
+    let (nearest_seg, seg_d2) = seg_tree.nearest_neighbor_with_distance_2(Coord.new(5.0, 2.0)) ?? (Line.new(Coord.zero(), Coord.zero()), -1.0)
+    assert nearest_seg == Line.new(Coord.new(0.0, 0.0), Coord.new(10.0, 0.0))
+    assert approx_rt(seg_d2, 4.0, 1.0e-12)
+
+    let hit_env = seg_tree.locate_in_envelope_intersecting(Aabb.from_bounds(9.0, -1.0, 11.0, 1.0))
+    assert hit_env.len() == 1
+    assert seg_tree.locate_in_envelope(Aabb.from_bounds(9.0, -1.0, 11.0, 1.0)).is_empty()
+
+    // Signed zero equivalence (-0.0 == 0.0) matching georust/rstar.
+    let ztree = RTree.new<Point>()
+    ztree.insert(Point.new(0.0, 0.0))
+    assert ztree.locate_at_point(Coord.new(-0.0, -0.0)) == .Some(Point.new(0.0, 0.0))
+    assert ztree.remove(Point.new(-0.0, -0.0)) == .Some(Point.new(0.0, 0.0))
+
+    // NaN coordinate resilience (matching georust/rstar).
+    let ntree = RTree.new<Point>()
+    ntree.insert(Point.new(10.0, 0.0))
+    ntree.insert(Point.new(std.f64.NAN, 0.0))
+    ntree.insert(Point.new(20.0, 0.0))
+    assert ntree.size() == 3
+    assert ntree.locate_at_point(Coord.new(10.0, 0.0)) == .Some(Point.new(10.0, 0.0))
+    assert ntree.locate_at_point(Coord.new(20.0, 0.0)) == .Some(Point.new(20.0, 0.0))
+    assert ntree.remove(Point.new(10.0, 0.0)) == .Some(Point.new(10.0, 0.0))
+
+    // Polygon indexing with CachedEnvelope + edge cases k=0 and k>size.
+    let p1 = CachedEnvelope.new<Polygon>(Rect.new(Coord.new(0.0, 0.0), Coord.new(2.0, 2.0)).to_polygon())
+    let p2 = CachedEnvelope.new<Polygon>(Rect.new(Coord.new(10.0, 10.0), Coord.new(12.0, 12.0)).to_polygon())
+    let ptree = RTree.new_with_params<CachedEnvelope<Polygon>>(RTreeParams.new(2, 4, 1))
+    ptree.insert(p1.clone())
+    ptree.insert(p2.clone())
+    assert ptree.check_invariants()
+    assert ptree.nearest_neighbors_k(Coord.new(1.0, 1.0), 0).is_empty()
+    let all_nn = ptree.nearest_neighbors_k_with_distance_2(Coord.new(1.0, 1.0), 10)
+    assert all_nn.len() == 2
+    let (_, d_first) = all_nn[0]
+    let (_, d_second) = all_nn[1]
+    assert d_first == 0.0
+    assert approx_rt(d_second, 162.0, 1.0e-12)
+}

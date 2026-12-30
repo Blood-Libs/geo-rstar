@@ -1,0 +1,196 @@
+/// 2D affine transformations (`translate`, `scale`, `rotate`, general `AffineTransform`)
+/// across all geometry primitives.
+namespace geo_rstar
+
+/// 2D affine transformation matrix:
+/// `x' = a * x + b * y + xoff`
+/// `y' = d * x + e * y + yoff`
+@derive(Copy, Eq, Show)
+pub struct AffineTransform {
+    pub a: f64
+    pub b: f64
+    pub xoff: f64
+    pub d: f64
+    pub e: f64
+    pub yoff: f64
+}
+
+/// The identity transformation.
+@inline
+pub fn AffineTransform.identity() -> AffineTransform {
+    AffineTransform { a: 1.0, b: 0.0, xoff: 0.0, d: 0.0, e: 1.0, yoff: 0.0 }
+}
+
+/// Translation by `(dx, dy)`.
+@inline
+pub fn AffineTransform.translation(dx: f64, dy: f64) -> AffineTransform {
+    AffineTransform { a: 1.0, b: 0.0, xoff: dx, d: 0.0, e: 1.0, yoff: dy }
+}
+
+/// Scaling by `(sx, sy)` about the origin `(0, 0)`.
+@inline
+pub fn AffineTransform.scaling(sx: f64, sy: f64) -> AffineTransform {
+    AffineTransform { a: sx, b: 0.0, xoff: 0.0, d: 0.0, e: sy, yoff: 0.0 }
+}
+
+/// Scaling by `(sx, sy)` about `origin`.
+@inline
+pub fn AffineTransform.scaling_around(sx: f64, sy: f64, origin: Coord) -> AffineTransform {
+    AffineTransform {
+        a: sx,
+        b: 0.0,
+        xoff: origin.x - sx * origin.x,
+        d: 0.0,
+        e: sy,
+        yoff: origin.y - sy * origin.y,
+    }
+}
+
+/// Counter-clockwise rotation by `angle_rad` radians about the origin `(0, 0)`.
+@inline
+pub fn AffineTransform.rotation_rad(angle_rad: f64) -> AffineTransform {
+    let (s, c) = angle_rad.sin_cos()
+    AffineTransform { a: c, b: -s, xoff: 0.0, d: s, e: c, yoff: 0.0 }
+}
+
+/// Counter-clockwise rotation by `angle_deg` degrees about the origin `(0, 0)`.
+@inline
+pub fn AffineTransform.rotation_deg(angle_deg: f64) -> AffineTransform {
+    AffineTransform.rotation_rad(deg_to_rad(angle_deg))
+}
+
+/// Counter-clockwise rotation by `angle_deg` degrees about `origin`.
+@inline
+pub fn AffineTransform.rotation_around_deg(angle_deg: f64, origin: Coord) -> AffineTransform {
+    let (s, c) = deg_to_rad(angle_deg).sin_cos()
+    AffineTransform {
+        a: c,
+        b: -s,
+        xoff: origin.x - c * origin.x + s * origin.y,
+        d: s,
+        e: c,
+        yoff: origin.y - s * origin.x - c * origin.y,
+    }
+}
+
+/// Composes two transforms: applies `first` then `second` (`second * first`).
+@inline
+pub fn AffineTransform.compose(first: AffineTransform, second: AffineTransform) -> AffineTransform {
+    AffineTransform {
+        a: second.a * first.a + second.b * first.d,
+        b: second.a * first.b + second.b * first.e,
+        xoff: second.a * first.xoff + second.b * first.yoff + second.xoff,
+        d: second.d * first.a + second.e * first.d,
+        e: second.d * first.b + second.e * first.e,
+        yoff: second.d * first.xoff + second.e * first.yoff + second.yoff,
+    }
+}
+
+/// Applies `t` to a single `Coord`.
+@inline
+pub fn AffineTransform.apply_coord(t: AffineTransform, c: Coord) -> Coord {
+    Coord {
+        x: t.a * c.x + t.b * c.y + t.xoff,
+        y: t.d * c.x + t.e * c.y + t.yoff,
+    }
+}
+
+/// Applies `t` to a `Point`.
+@inline
+pub fn AffineTransform.apply_point(t: AffineTransform, p: Point) -> Point {
+    t.apply_coord(p.coord()).to_point()
+}
+
+/// Applies `t` to a `Line`.
+@inline
+pub fn AffineTransform.apply_line(t: AffineTransform, l: Line) -> Line {
+    Line { start: t.apply_coord(l.start), end: t.apply_coord(l.end) }
+}
+
+/// Applies `t` to a `LineString`.
+pub fn AffineTransform.apply_linestring(t: AffineTransform, ls: LineString) -> LineString {
+    let out: Vec<Coord> = Vec.with_capacity<Coord>(ls.coords.len())
+    for c in ls.coords {
+        out.push(t.apply_coord(c))
+    }
+    LineString { coords: move out }
+}
+
+/// Applies `t` to a `Polygon`.
+pub fn AffineTransform.apply_polygon(t: AffineTransform, poly: Polygon) -> Polygon {
+    let ext = t.apply_linestring(poly.exterior)
+    let holes: Vec<LineString> = Vec.with_capacity<LineString>(poly.interiors.len())
+    for h in poly.interiors {
+        holes.push(t.apply_linestring(h))
+    }
+    Polygon { exterior: move ext, interiors: move holes }
+}
+
+/// Applies `t` to any `Geometry`. Note: rotating a `Rect` converts it into a `Polygon`
+/// when off-diagonal terms `b` or `d` are non-zero.
+pub fn affine_transform(g: Geometry, t: AffineTransform) -> Geometry {
+    match g {
+        .Point(p) => .Point(t.apply_point(p)),
+        .PointEmpty => .PointEmpty,
+        .Line(l) => .Line(t.apply_line(l)),
+        .LineString(ls) => .LineString(t.apply_linestring(ls)),
+        .Polygon(poly) => .Polygon(t.apply_polygon(poly)),
+        .Rect(r) => {
+            if t.b == 0.0 && t.d == 0.0 {
+                .Rect(Rect.new(t.apply_coord(r.min), t.apply_coord(r.max)))
+            } else {
+                .Polygon(t.apply_polygon(r.to_polygon()))
+            }
+        },
+        .MultiPoint(mp) => {
+            let out: Vec<Point> = Vec.with_capacity<Point>(mp.points.len())
+            for p in mp.points { out.push(t.apply_point(p)) }
+            .MultiPoint(MultiPoint { points: move out })
+        },
+        .MultiLineString(mls) => {
+            let out: Vec<LineString> = Vec.with_capacity<LineString>(mls.lines.len())
+            for ls in mls.lines { out.push(t.apply_linestring(ls)) }
+            .MultiLineString(MultiLineString { lines: move out })
+        },
+        .MultiPolygon(mp) => {
+            let out: Vec<Polygon> = Vec.with_capacity<Polygon>(mp.polygons.len())
+            for poly in mp.polygons { out.push(t.apply_polygon(poly)) }
+            .MultiPolygon(MultiPolygon { polygons: move out })
+        },
+        .GeometryCollection(gc) => {
+            let out: Vec<Geometry> = Vec.with_capacity<Geometry>(gc.geometries.len())
+            for child in gc.geometries { out.push(affine_transform(child, t)) }
+            .GeometryCollection(GeometryCollection { geometries: move out })
+        },
+    }
+}
+
+/// Translates any `Geometry` by `(dx, dy)`.
+@inline
+pub fn translate(g: Geometry, dx: f64, dy: f64) -> Geometry {
+    affine_transform(g, AffineTransform.translation(dx, dy))
+}
+
+/// Scales any `Geometry` by `(sx, sy)` around the origin `(0, 0)`.
+@inline
+pub fn scale(g: Geometry, sx: f64, sy: f64) -> Geometry {
+    affine_transform(g, AffineTransform.scaling(sx, sy))
+}
+
+/// Scales any `Geometry` by `(sx, sy)` around `origin`.
+@inline
+pub fn scale_around(g: Geometry, sx: f64, sy: f64, origin: Coord) -> Geometry {
+    affine_transform(g, AffineTransform.scaling_around(sx, sy, origin))
+}
+
+/// Rotates any `Geometry` counter-clockwise by `angle_deg` degrees around the origin `(0, 0)`.
+@inline
+pub fn rotate_deg(g: Geometry, angle_deg: f64) -> Geometry {
+    affine_transform(g, AffineTransform.rotation_deg(angle_deg))
+}
+
+/// Rotates any `Geometry` counter-clockwise by `angle_deg` degrees around `origin`.
+@inline
+pub fn rotate_around_deg(g: Geometry, angle_deg: f64, origin: Coord) -> Geometry {
+    affine_transform(g, AffineTransform.rotation_around_deg(angle_deg, origin))
+}

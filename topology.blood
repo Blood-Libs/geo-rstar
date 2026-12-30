@@ -1,0 +1,674 @@
+/// Topological predicates (`CoordPos`, `point_in_polygon`, `contains`, `covers`, `intersects`)
+/// and exact 2D Convex Hull (Andrew's monotone chain with Shewchuk's `orient2d`).
+namespace geo_rstar
+
+/// Position of a coordinate relative to a geometry (OGC Simple Feature semantics).
+@derive(Copy, Eq, Show)
+pub enum CoordPos {
+    Inside
+    OnBoundary
+    Outside
+}
+
+/// Helper: returns `true` when `v` lies in `[min(a, b), max(a, b)]`.
+@inline
+priv fn value_in_between(v: f64, a: f64, b: f64) -> bool {
+    (a <= v && v <= b) || (b <= v && v <= a)
+}
+
+/// Helper: returns `true` when coordinate `p` lies in the closed bounding box of `(a, b)`.
+@inline
+priv fn point_in_segment_bbox(p: Coord, a: Coord, b: Coord) -> bool {
+    value_in_between(p.x, a.x, b.x) && value_in_between(p.y, a.y, b.y)
+}
+
+/// Returns `true` if coordinate `c` lies on closed line segment `l` (including endpoints).
+pub fn intersects_coord_line(c: Coord, l: Line) -> bool {
+    point_in_segment_bbox(c, l.start, l.end) && orient2d(l.start, l.end, c) is .Collinear
+}
+
+/// Returns `true` if two line segments `a` and `b` share at least one point
+/// (proper crossing, endpoint touch, T-junction, or collinear overlap).
+pub fn intersects_line_line(a: Line, b: Line) -> bool {
+    if a.start == a.end {
+        return intersects_coord_line(a.start, b)
+    }
+    if b.start == b.end {
+        return intersects_coord_line(b.start, a)
+    }
+    let o1 = orient2d(a.start, a.end, b.start)
+    let o2 = orient2d(a.start, a.end, b.end)
+    if o1 != o2 {
+        let o3 = orient2d(b.start, b.end, a.start)
+        let o4 = orient2d(b.start, b.end, a.end)
+        o3 != o4
+    } else if o1 is .Collinear {
+        point_in_segment_bbox(b.start, a.start, a.end)
+            || point_in_segment_bbox(b.end, a.start, a.end)
+            || point_in_segment_bbox(a.start, b.start, b.end)
+            || point_in_segment_bbox(a.end, b.start, b.end)
+    } else {
+        false
+    }
+}
+
+/// Returns `true` iff two segments properly cross strictly in their interiors.
+pub fn lines_properly_cross(a: Line, b: Line) -> bool {
+    let o1 = orient2d(a.start, a.end, b.start)
+    let o2 = orient2d(a.start, a.end, b.end)
+    let o3 = orient2d(b.start, b.end, a.start)
+    let o4 = orient2d(b.start, b.end, a.end)
+    ((o1 is .CounterClockwise && o2 is .Clockwise) || (o1 is .Clockwise && o2 is .CounterClockwise))
+        && ((o3 is .CounterClockwise && o4 is .Clockwise) || (o3 is .Clockwise && o4 is .CounterClockwise))
+}
+
+/// Computes exact `CoordPos` (`Inside`, `OnBoundary`, or `Outside`) of `coord` relative to a
+/// closed `LineString` ring using the winding number algorithm with robust `orient2d` and
+/// exact boundary detection.
+pub fn coord_pos_relative_to_ring(coord: Coord, ring: LineString) -> CoordPos {
+    let n = ring.coords.len()
+    if n == 0 { return .Outside }
+    if n == 1 {
+        return if coord == ring.coords[0] { .OnBoundary } else { .Outside }
+    }
+    let winding: i64 = 0
+    for i in 0..(n - 1) {
+        let s = ring.coords[i]
+        let e = ring.coords[i + 1]
+        if s.y <= coord.y {
+            if e.y >= coord.y {
+                let o = orient2d(s, e, coord)
+                if o is .CounterClockwise && e.y != coord.y {
+                    winding += 1
+                } else if o is .Collinear && value_in_between(coord.x, s.x, e.x) {
+                    return .OnBoundary
+                }
+            }
+        } else if e.y <= coord.y {
+            let o = orient2d(s, e, coord)
+            if o is .Clockwise {
+                winding -= 1
+            } else if o is .Collinear && value_in_between(coord.x, s.x, e.x) {
+                return .OnBoundary
+            }
+        }
+    }
+    if winding == 0 { .Outside } else { .Inside }
+}
+
+/// Computes exact `CoordPos` of `p` relative to `poly` (exterior + all interior holes).
+/// - Strictly inside exterior and outside all holes -> `Inside`
+/// - On exterior boundary or on any hole boundary -> `OnBoundary`
+/// - Outside exterior or strictly inside a hole -> `Outside`
+pub fn point_in_polygon_pos(p: Point, poly: Polygon) -> CoordPos {
+    if poly.is_empty() { return .Outside }
+    let c = p.coord()
+    match poly.bounding_rect() {
+        .Some(r) => {
+            if c.x < r.min.x || c.x > r.max.x || c.y < r.min.y || c.y > r.max.y {
+                return .Outside
+            }
+        },
+        .None => return .Outside,
+    }
+    match coord_pos_relative_to_ring(c, poly.exterior) {
+        .Outside => .Outside,
+        .OnBoundary => .OnBoundary,
+        .Inside => {
+            for hole in poly.interiors {
+                match coord_pos_relative_to_ring(c, hole) {
+                    .Outside => (),
+                    .OnBoundary => return .OnBoundary,
+                    .Inside => return .Outside,
+                }
+            }
+            .Inside
+        },
+    }
+}
+
+/// OGC `Contains` for Polygon-Point: `true` iff `p` is strictly in the interior of `poly`
+/// (not on the exterior boundary, not on a hole boundary, and not inside a hole).
+@inline
+pub fn point_in_polygon(p: Point, poly: Polygon) -> bool {
+    point_in_polygon_pos(p, poly) is .Inside
+}
+
+/// OGC `Covers` / inclusive point-in-polygon: `true` iff `p` is inside OR on the boundary of `poly`.
+@inline
+pub fn polygon_covers_point(poly: Polygon, p: Point) -> bool {
+    !(point_in_polygon_pos(p, poly) is .Outside)
+}
+
+/// Returns `true` if `r` intersects coordinate `c` (inclusive of boundary).
+@inline
+pub fn intersects_rect_coord(r: Rect, c: Coord) -> bool {
+    c.x >= r.min.x && c.x <= r.max.x && c.y >= r.min.y && c.y <= r.max.y
+}
+
+/// Returns `true` if two `Rect`s intersect (inclusive of touching edges/corners).
+@inline
+pub fn intersects_rect_rect(a: Rect, b: Rect) -> bool {
+    a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y
+}
+
+/// Returns `true` if `r` intersects line segment `l`.
+pub fn intersects_rect_line(r: Rect, l: Line) -> bool {
+    if !intersects_rect_rect(r, l.bounding_rect()) { return false }
+    let c0 = r.min
+    let c1 = Coord { x: r.max.x, y: r.min.y }
+    let o0 = orient2d(l.start, l.end, c0)
+    let o1 = orient2d(l.start, l.end, c1)
+    if o0 != o1 { return true }
+    let c2 = r.max
+    let o2 = orient2d(l.start, l.end, c2)
+    if o0 != o2 { return true }
+    let c3 = Coord { x: r.min.x, y: r.max.y }
+    let o3 = orient2d(l.start, l.end, c3)
+    if o0 != o3 { return true }
+    o0 is .Collinear
+}
+
+/// Returns `true` if `ls` intersects coordinate `c`.
+pub fn intersects_linestring_coord(ls: LineString, c: Coord) -> bool {
+    let n = ls.coords.len()
+    if n == 0 { return false }
+    if n == 1 { return ls.coords[0] == c }
+    for i in 0..(n - 1) {
+        if intersects_coord_line(c, Line { start: ls.coords[i], end: ls.coords[i + 1] }) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if `ls` intersects line segment `l`.
+pub fn intersects_linestring_line(ls: LineString, l: Line) -> bool {
+    let n = ls.coords.len()
+    if n == 0 { return false }
+    if n == 1 { return intersects_coord_line(ls.coords[0], l) }
+    for i in 0..(n - 1) {
+        if intersects_line_line(Line { start: ls.coords[i], end: ls.coords[i + 1] }, l) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if two `LineString`s intersect.
+pub fn intersects_linestring_linestring(a: LineString, b: LineString) -> bool {
+    match (a.bounding_rect(), b.bounding_rect()) {
+        (.Some(ra), .Some(rb)) => {
+            if !intersects_rect_rect(ra, rb) { return false }
+        },
+        _ => return false,
+    }
+    let na = a.coords.len()
+    let nb = b.coords.len()
+    if na == 1 { return intersects_linestring_coord(b, a.coords[0]) }
+    if nb == 1 { return intersects_linestring_coord(a, b.coords[0]) }
+    for i in 0..(na - 1) {
+        let la = Line { start: a.coords[i], end: a.coords[i + 1] }
+        for j in 0..(nb - 1) {
+            let lb = Line { start: b.coords[j], end: b.coords[j + 1] }
+            if intersects_line_line(la, lb) { return true }
+        }
+    }
+    false
+}
+
+/// Returns `true` if `poly` intersects line segment `l`.
+pub fn intersects_polygon_line(poly: Polygon, l: Line) -> bool {
+    if poly.is_empty() { return false }
+    if polygon_covers_point(poly, l.start.to_point()) || polygon_covers_point(poly, l.end.to_point()) {
+        return true
+    }
+    if intersects_linestring_line(poly.exterior, l) { return true }
+    for hole in poly.interiors {
+        if intersects_linestring_line(hole, l) { return true }
+    }
+    false
+}
+
+/// Returns `true` if `poly` intersects `LineString` `ls`.
+pub fn intersects_polygon_linestring(poly: Polygon, ls: LineString) -> bool {
+    if poly.is_empty() || ls.is_empty() { return false }
+    if ls.coords.len() == 1 {
+        return polygon_covers_point(poly, ls.coords[0].to_point())
+    }
+    for i in 0..(ls.coords.len() - 1) {
+        if intersects_polygon_line(poly, Line { start: ls.coords[i], end: ls.coords[i + 1] }) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if two `Polygon`s intersect (exact check matching `georust/geo`, handling holes).
+pub fn intersects_polygon_polygon(a: Polygon, b: Polygon) -> bool {
+    match (a.bounding_rect(), b.bounding_rect()) {
+        (.Some(ra), .Some(rb)) => {
+            if !intersects_rect_rect(ra, rb) { return false }
+        },
+        _ => return false,
+    }
+    if polygon_covers_point(b, a.exterior.coords[0].to_point()) { return true }
+    if polygon_covers_point(a, b.exterior.coords[0].to_point()) { return true }
+    if intersects_linestring_linestring(a.exterior, b.exterior) { return true }
+    for ha in a.interiors {
+        if intersects_linestring_linestring(ha, b.exterior) { return true }
+    }
+    for hb in b.interiors {
+        if intersects_linestring_linestring(a.exterior, hb) { return true }
+    }
+    false
+}
+
+/// Returns `true` if `poly` intersects `Rect` `r`.
+pub fn intersects_polygon_rect(poly: Polygon, r: Rect) -> bool {
+    intersects_polygon_polygon(poly, r.to_polygon())
+}
+
+/// Helper: zero-clone intersection test between a borrowed `LineString` and any `Geometry`.
+priv fn intersects_linestring_geom(ls: LineString, other: Geometry) -> bool {
+    if ls.is_empty() || other.is_empty() { return false }
+    match other {
+        .Point(p) => intersects_linestring_coord(ls, p.coord()),
+        .PointEmpty => false,
+        .Line(l) => intersects_linestring_line(ls, l),
+        .LineString(b) => intersects_linestring_linestring(ls, b),
+        .Polygon(poly) => intersects_polygon_linestring(poly, ls),
+        .Rect(r) => intersects_polygon_linestring(r.to_polygon(), ls),
+        .MultiPoint(mp) => {
+            for p in mp.points { if intersects_linestring_coord(ls, p.coord()) { return true } }
+            false
+        },
+        .MultiLineString(mls) => {
+            for b in mls.lines { if intersects_linestring_linestring(ls, b) { return true } }
+            false
+        },
+        .MultiPolygon(mp) => {
+            for poly in mp.polygons { if intersects_polygon_linestring(poly, ls) { return true } }
+            false
+        },
+        .GeometryCollection(gc) => {
+            for g in gc.geometries { if intersects_linestring_geom(ls, g) { return true } }
+            false
+        },
+    }
+}
+
+/// Helper: zero-clone intersection test between a borrowed `Polygon` and any `Geometry`.
+priv fn intersects_polygon_geom(poly: Polygon, other: Geometry) -> bool {
+    if poly.is_empty() || other.is_empty() { return false }
+    match other {
+        .Point(p) => polygon_covers_point(poly, p),
+        .PointEmpty => false,
+        .Line(l) => intersects_polygon_line(poly, l),
+        .LineString(ls) => intersects_polygon_linestring(poly, ls),
+        .Polygon(b) => intersects_polygon_polygon(poly, b),
+        .Rect(r) => intersects_polygon_rect(poly, r),
+        .MultiPoint(mp) => {
+            for p in mp.points { if polygon_covers_point(poly, p) { return true } }
+            false
+        },
+        .MultiLineString(mls) => {
+            for ls in mls.lines { if intersects_polygon_linestring(poly, ls) { return true } }
+            false
+        },
+        .MultiPolygon(mp) => {
+            for b in mp.polygons { if intersects_polygon_polygon(poly, b) { return true } }
+            false
+        },
+        .GeometryCollection(gc) => {
+            for g in gc.geometries { if intersects_polygon_geom(poly, g) { return true } }
+            false
+        },
+    }
+}
+
+/// General intersection predicate across any two `Geometry` values.
+pub fn intersects(a: Geometry, b: Geometry) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    match (a.bounding_rect(), b.bounding_rect()) {
+        (.Some(ra), .Some(rb)) => {
+            if !intersects_rect_rect(ra, rb) { return false }
+        },
+        _ => return false,
+    }
+    match (a, b) {
+        (.MultiPoint(mp), other) => {
+            for p in mp.points { if intersects(.Point(p), other) { return true } }
+            false
+        },
+        (other, .MultiPoint(mp)) => {
+            for p in mp.points { if intersects(other, .Point(p)) { return true } }
+            false
+        },
+        (.MultiLineString(mls), other) => {
+            for ls in mls.lines { if intersects_linestring_geom(ls, other) { return true } }
+            false
+        },
+        (other, .MultiLineString(mls)) => {
+            for ls in mls.lines { if intersects_linestring_geom(ls, other) { return true } }
+            false
+        },
+        (.MultiPolygon(mp), other) => {
+            for poly in mp.polygons { if intersects_polygon_geom(poly, other) { return true } }
+            false
+        },
+        (other, .MultiPolygon(mp)) => {
+            for poly in mp.polygons { if intersects_polygon_geom(poly, other) { return true } }
+            false
+        },
+        (.GeometryCollection(gc), other) => {
+            for g in gc.geometries { if intersects(g, other) { return true } }
+            false
+        },
+        (other, .GeometryCollection(gc)) => {
+            for g in gc.geometries { if intersects(other, g) { return true } }
+            false
+        },
+        (.Point(pa), .Point(pb)) => pa == pb,
+        (.Point(p), .Line(l)) => intersects_coord_line(p.coord(), l),
+        (.Line(l), .Point(p)) => intersects_coord_line(p.coord(), l),
+        (.Point(p), .LineString(ls)) => intersects_linestring_coord(ls, p.coord()),
+        (.LineString(ls), .Point(p)) => intersects_linestring_coord(ls, p.coord()),
+        (.Point(p), .Polygon(poly)) => polygon_covers_point(poly, p),
+        (.Polygon(poly), .Point(p)) => polygon_covers_point(poly, p),
+        (.Point(p), .Rect(r)) => intersects_rect_coord(r, p.coord()),
+        (.Rect(r), .Point(p)) => intersects_rect_coord(r, p.coord()),
+        (.Line(la), .Line(lb)) => intersects_line_line(la, lb),
+        (.Line(l), .LineString(ls)) => intersects_linestring_line(ls, l),
+        (.LineString(ls), .Line(l)) => intersects_linestring_line(ls, l),
+        (.Line(l), .Polygon(poly)) => intersects_polygon_line(poly, l),
+        (.Polygon(poly), .Line(l)) => intersects_polygon_line(poly, l),
+        (.Line(l), .Rect(r)) => intersects_rect_line(r, l),
+        (.Rect(r), .Line(l)) => intersects_rect_line(r, l),
+        (.LineString(la), .LineString(lb)) => intersects_linestring_linestring(la, lb),
+        (.LineString(ls), .Polygon(poly)) => intersects_polygon_linestring(poly, ls),
+        (.Polygon(poly), .LineString(ls)) => intersects_polygon_linestring(poly, ls),
+        (.LineString(ls), .Rect(r)) => intersects_polygon_linestring(r.to_polygon(), ls),
+        (.Rect(r), .LineString(ls)) => intersects_polygon_linestring(r.to_polygon(), ls),
+        (.Polygon(pa), .Polygon(pb)) => intersects_polygon_polygon(pa, pb),
+        (.Polygon(poly), .Rect(r)) => intersects_polygon_rect(poly, r),
+        (.Rect(r), .Polygon(poly)) => intersects_polygon_rect(poly, r),
+        (.Rect(ra), .Rect(rb)) => intersects_rect_rect(ra, rb),
+        _ => false,
+    }
+}
+
+/// Returns `true` if `outer` completely contains `inner` (strict OGC containment for `Point` in
+/// `Polygon`/`Rect`, full inclusion for `Rect` in `Rect` and `Polygon` in `Polygon`).
+pub fn contains_rect_rect(outer: Rect, inner: Rect) -> bool {
+    outer.min.x <= inner.min.x
+        && inner.max.x <= outer.max.x
+        && outer.min.y <= inner.min.y
+        && inner.max.y <= outer.max.y
+}
+
+/// Returns `true` if `outer` polygon contains `inner` line segment (no part of `inner` outside
+/// `outer` and at least one interior point inside `outer`).
+pub fn polygon_contains_line(outer: Polygon, l: Line) -> bool {
+    if outer.is_empty() { return false }
+    let ps = point_in_polygon_pos(l.start.to_point(), outer)
+    let pe = point_in_polygon_pos(l.end.to_point(), outer)
+    if ps is .Outside || pe is .Outside { return false }
+    let pm = point_in_polygon_pos(l.midpoint(), outer)
+    if !(pm is .Inside) { return false }
+    // Ensure `l` does not properly cross any ring boundary of `outer`.
+    let n = outer.exterior.coords.len()
+    for i in 0..(n - 1) {
+        if lines_properly_cross(l, Line { start: outer.exterior.coords[i], end: outer.exterior.coords[i + 1] }) {
+            return false
+        }
+    }
+    for hole in outer.interiors {
+        let hn = hole.coords.len()
+        for i in 0..(hn - 1) {
+            if lines_properly_cross(l, Line { start: hole.coords[i], end: hole.coords[i + 1] }) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` if `outer` polygon contains `inner` polygon (every vertex/edge of `inner` lies
+/// within `outer`, no proper boundary crossing, and no hole of `outer` lies inside `inner`).
+pub fn polygon_contains_polygon(outer: Polygon, inner: Polygon) -> bool {
+    if outer.is_empty() || inner.is_empty() { return false }
+    match (outer.bounding_rect(), inner.bounding_rect()) {
+        (.Some(ro), .Some(ri)) => {
+            if !contains_rect_rect(ro, ri) { return false }
+        },
+        _ => return false,
+    }
+    let has_interior_point = false
+    let n = inner.exterior.coords.len()
+    for i in 0..(n - 1) {
+        let a = inner.exterior.coords[i]
+        let b = inner.exterior.coords[i + 1]
+        let pa = point_in_polygon_pos(a.to_point(), outer)
+        if pa is .Outside { return false }
+        if pa is .Inside { has_interior_point = true }
+        let mid = Line { start: a, end: b }.midpoint()
+        let pm = point_in_polygon_pos(mid, outer)
+        if pm is .Outside { return false }
+        if pm is .Inside { has_interior_point = true }
+        let seg = Line { start: a, end: b }
+        let on = outer.exterior.coords.len()
+        for k in 0..(on - 1) {
+            if lines_properly_cross(seg, Line { start: outer.exterior.coords[k], end: outer.exterior.coords[k + 1] }) {
+                return false
+            }
+        }
+        for hole in outer.interiors {
+            let hn = hole.coords.len()
+            for k in 0..(hn - 1) {
+                if lines_properly_cross(seg, Line { start: hole.coords[k], end: hole.coords[k + 1] }) {
+                    return false
+                }
+            }
+        }
+    }
+    // Check that no hole of `outer` sits strictly inside `inner` without being covered by a hole of `inner`.
+    for hole in outer.interiors {
+        if !hole.coords.is_empty() {
+            if point_in_polygon(hole.coords[0].to_point(), inner) {
+                return false
+            }
+        }
+    }
+    if has_interior_point { return true }
+    // Fallback: check centroid of `inner` if all edges coincide with boundary.
+    match centroid_polygon(inner) {
+        .Some(c) => point_in_polygon(c, outer),
+        .None => false,
+    }
+}
+
+/// Helper: zero-clone containment test for a borrowed `Polygon` against any `Geometry`.
+priv fn polygon_contains_geom(poly: Polygon, target: Geometry) -> bool {
+    match target {
+        .Point(p) => point_in_polygon(p, poly),
+        .Line(l) => polygon_contains_line(poly, l),
+        .LineString(ls) => {
+            if ls.coords.len() < 2 {
+                if ls.coords.len() == 1 { return point_in_polygon(ls.coords[0].to_point(), poly) }
+                return false
+            }
+            for i in 0..(ls.coords.len() - 1) {
+                if !polygon_contains_line(poly, Line { start: ls.coords[i], end: ls.coords[i + 1] }) {
+                    return false
+                }
+            }
+            true
+        },
+        .Rect(r) => polygon_contains_polygon(poly, r.to_polygon()),
+        .Polygon(inner) => polygon_contains_polygon(poly, inner),
+        .MultiPoint(mp) => {
+            let any_inside = false
+            for p in mp.points {
+                match point_in_polygon_pos(p, poly) {
+                    .Outside => return false,
+                    .Inside => { any_inside = true },
+                    .OnBoundary => (),
+                }
+            }
+            any_inside
+        },
+        _ => false,
+    }
+}
+
+/// General `contains(container, target)` predicate across geometries.
+pub fn contains(container: Geometry, target: Geometry) -> bool {
+    if container.is_empty() || target.is_empty() { return false }
+    match (container, target) {
+        (.Point(a), .Point(b)) => a == b,
+        (.Rect(r), .Point(p)) => {
+            p.x > r.min.x && p.x < r.max.x && p.y > r.min.y && p.y < r.max.y
+        },
+        (.Rect(a), .Rect(b)) => contains_rect_rect(a, b),
+        (.Rect(r), other) => polygon_contains_geom(r.to_polygon(), other),
+        (.Polygon(poly), other) => polygon_contains_geom(poly, other),
+        (.MultiPolygon(mp), other) => {
+            for poly in mp.polygons {
+                if polygon_contains_geom(poly, other) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Convex Hull (Andrew's Monotone Chain with exact Shewchuk orient2d)
+// -----------------------------------------------------------------------------
+
+/// Computes the 2D convex hull of a slice of coordinates using Andrew's monotone chain algorithm.
+/// Returns a closed counter-clockwise `Polygon` (or empty `Polygon` if input is empty).
+pub fn convex_hull_coords(coords: [Coord]) -> Polygon {
+    if coords.len == 0 { return Polygon.empty() }
+    let pts: Vec<Coord> = Vec.with_capacity<Coord>(coords.len)
+    for c in coords {
+        if c.is_finite() { pts.push(c) }
+    }
+    if pts.is_empty() { return Polygon.empty() }
+
+    pts.sort_unstable_by { (a: Coord, b: Coord) -> Ordering =>
+        match Ord.cmp(a.x, b.x) {
+            Ordering.Equal => Ord.cmp(a.y, b.y),
+            other => other,
+        }
+    }
+
+    // Deduplicate identical consecutive points.
+    let uniq: Vec<Coord> = Vec.with_capacity<Coord>(pts.len())
+    uniq.push(pts[0])
+    for i in 1..pts.len() {
+        if pts[i] != pts[i - 1] {
+            uniq.push(pts[i])
+        }
+    }
+
+    let n = uniq.len()
+    if n == 1 {
+        return Polygon.from_exterior(LineString.new([uniq[0], uniq[0], uniq[0], uniq[0]]))
+    }
+    if n == 2 {
+        return Polygon.from_exterior(LineString.new([uniq[0], uniq[1], uniq[0]]))
+    }
+
+    // Lower hull
+    let lower: Vec<Coord> = Vec.with_capacity<Coord>(n)
+    for i in 0..n {
+        let p = uniq[i]
+        while lower.len() >= 2 {
+            let l = lower.len()
+            let o = orient2d(lower[l - 2], lower[l - 1], p)
+            if o is .CounterClockwise { break }
+            let _ = lower.try_pop()
+        }
+        lower.push(p)
+    }
+
+    // Upper hull
+    let upper: Vec<Coord> = Vec.with_capacity<Coord>(n)
+    let idx = n
+    while idx > 0 {
+        idx -= 1
+        let p = uniq[idx]
+        while upper.len() >= 2 {
+            let l = upper.len()
+            let o = orient2d(upper[l - 2], upper[l - 1], p)
+            if o is .CounterClockwise { break }
+            let _ = upper.try_pop()
+        }
+        upper.push(p)
+    }
+
+    // Concatenate lower (minus last) and upper (keeps closing vertex == lower[0]).
+    let hull: Vec<Coord> = Vec.with_capacity<Coord>(lower.len() + upper.len())
+    for i in 0..(lower.len() - 1) {
+        hull.push(lower[i])
+    }
+    for i in 0..upper.len() {
+        hull.push(upper[i])
+    }
+    Polygon.from_exterior(LineString.new(move hull))
+}
+
+/// Collects all coordinates of any `Geometry` into `out`.
+priv fn collect_geometry_coords(g: Geometry, mut out: Vec<Coord>) {
+    match g {
+        .Point(p) => out.push(p.coord()),
+        .PointEmpty => (),
+        .Line(l) => {
+            out.push(l.start)
+            out.push(l.end)
+        },
+        .LineString(ls) => {
+            for c in ls.coords { out.push(c) }
+        },
+        .Polygon(poly) => {
+            for c in poly.exterior.coords { out.push(c) }
+            for hole in poly.interiors {
+                for c in hole.coords { out.push(c) }
+            }
+        },
+        .Rect(r) => {
+            out.push(r.min)
+            out.push(Coord { x: r.max.x, y: r.min.y })
+            out.push(r.max)
+            out.push(Coord { x: r.min.x, y: r.max.y })
+        },
+        .MultiPoint(mp) => {
+            for p in mp.points { out.push(p.coord()) }
+        },
+        .MultiLineString(mls) => {
+            for ls in mls.lines {
+                for c in ls.coords { out.push(c) }
+            }
+        },
+        .MultiPolygon(mp) => {
+            for poly in mp.polygons {
+                for c in poly.exterior.coords { out.push(c) }
+                for hole in poly.interiors {
+                    for c in hole.coords { out.push(c) }
+                }
+            }
+        },
+        .GeometryCollection(gc) => {
+            for child in gc.geometries { collect_geometry_coords(child, mut out) }
+        },
+    }
+}
+
+/// Computes the 2D convex hull of any `Geometry`.
+pub fn convex_hull(g: Geometry) -> Polygon {
+    let pts: Vec<Coord> = []
+    collect_geometry_coords(g, mut pts)
+    convex_hull_coords(pts.view_of())
+}

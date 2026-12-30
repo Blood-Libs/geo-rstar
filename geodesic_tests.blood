@@ -1,0 +1,269 @@
+/// Tests for Haversine, Vincenty, Karney-style WGS84 geodesics (real cities, antimeridian,
+/// poles, antipodes, direct/inverse round-trip), planar Shoelace area, Chamberlain-Duquette
+/// spherical area, spherical excess area, and dimensionality-weighted centroids.
+namespace geo_rstar
+
+priv fn approx_geo(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+test "haversine and vincenty real cities nyc london sao paulo rio sofia plovdiv" {
+    let nyc = Point.new(-74.006, 40.7128)
+    let london = Point.new(-0.1278, 51.5074)
+    let sao_paulo = Point.new(-46.633308, -23.550520)
+    let rio = Point.new(-43.172896, -22.906847)
+    let sofia = Point.new(23.319941, 42.698334)
+    let plovdiv = Point.new(24.742168, 42.136097)
+
+    // Exact georust/geo reference values: NYC <-> London
+    assert haversine_distance(nyc, london).round() == 5_570_230.0
+    assert vincenty_distance(nyc, london)?.round() == 5_585_234.0
+    assert geodesic_distance(nyc, london).round() == 5_585_234.0
+
+    // Exact georust/geo reference values: Sofia <-> Plovdiv
+    assert approx_geo(haversine_distance(sofia, plovdiv), 132_433.099_294_601_94, 1.0e-5)
+    assert approx_geo(geodesic_distance(sofia, plovdiv), 132_675.501_858_820_6, 1.0e-2)
+
+    // São Paulo <-> Rio de Janeiro (~360.7 km geodesic, ~360.7 km Haversine)
+    let d_sp_rio_hav = haversine_distance(sao_paulo, rio)
+    let d_sp_rio_vin = vincenty_distance(sao_paulo, rio)?
+    assert d_sp_rio_hav > 355_000.0 && d_sp_rio_hav < 365_000.0
+    assert d_sp_rio_vin > 355_000.0 && d_sp_rio_vin < 365_000.0
+    assert (d_sp_rio_hav - d_sp_rio_vin).abs() < 2_500.0
+    // Symmetry: distance(A, B) == distance(B, A)
+    assert approx_geo(d_sp_rio_vin, vincenty_distance(rio, sao_paulo)?, 1.0e-6)
+
+    // São Paulo <-> NYC: mostly meridional route, so WGS84 oblateness makes geodesic (~7,657.8 km)
+    // ~28 km shorter than spherical Haversine (~7,685.8 km)!
+    let d_sp_nyc_hav = haversine_distance(sao_paulo, nyc)
+    let d_sp_nyc_geo = geodesic_distance(sao_paulo, nyc)
+    assert approx_geo(d_sp_nyc_hav, 7_685_766.0, 200.0)
+    assert approx_geo(d_sp_nyc_geo, 7_657_832.1, 5.0)
+    assert d_sp_nyc_hav - d_sp_nyc_geo > 25_000.0
+
+    // São Paulo <-> London (~9,470–9,510 km)
+    let d_sp_lon = geodesic_distance(sao_paulo, london)
+    assert d_sp_lon > 9_460_000.0 && d_sp_lon < 9_540_000.0
+
+    // LineString lengths across metric spaces (SP -> Rio -> NYC -> London).
+    let tour = LineString.new([
+        sao_paulo.coord(),
+        rio.coord(),
+        nyc.coord(),
+        london.coord(),
+    ])
+    let tour_hav = haversine_length(tour)
+    let tour_vin = vincenty_length(tour)?
+    let tour_geo = geodesic_length(tour)
+    assert approx_geo(tour_vin, tour_geo, 1.0e-4)
+    assert tour_hav > 13_000_000.0 && tour_geo > 13_000_000.0
+}
+
+test "vincenty upstream reference vectors and antipodal behavior" {
+    let a1 = Point.new(17.072561, 48.154563)
+    let b1 = Point.new(17.072562, 48.154564)
+    assert approx_geo(vincenty_distance(a1, b1)?, 0.133_789_441_176_480_12, 1.0e-5)
+
+    let b2 = Point.new(17.064064, 48.158800)
+    assert approx_geo(vincenty_distance(a1, b2)?, 788.414_829_523_696_7, 1.0e-4)
+
+    let a3 = Point.new(17.107558, 48.148636)
+    let b3 = Point.new(16.372477, 48.208810)
+    assert approx_geo(vincenty_distance(a3, b3)?, 55_073.682_463_660_03, 1.0e-4)
+
+    // Equatorial 100° arc
+    let eq_d = vincenty_distance(Point.new(0.0, 0.0), Point.new(100.0, 0.0))?
+    assert approx_geo(eq_d, 11_131_949.079, 1.0e-2)
+
+    // Coincident points
+    assert vincenty_distance(Point.new(12.3, 4.56), Point.new(12.3, 4.56))? == 0.0
+
+    // Strict Vincenty fails to converge on exact antipodes (matching georust/geo),
+    // while `geodesic_inverse` (Karney-style) converges accurately!
+    let anti_a = Point.new(2.0, 4.0)
+    let anti_b = Point.new(-178.0, -4.0)
+    let strict_res = try { vincenty_distance(anti_a, anti_b)? }
+    assert strict_res == .Err(.FailedToConverge)
+
+    let karney_res = geodesic_inverse(anti_a, anti_b)
+    // Exact WGS84 distance between (2, 4) and (-178, -4) is ~19,996,600 m (shorter than equator pi*a).
+    assert karney_res.distance > 19_990_000.0 && karney_res.distance < 20_010_000.0
+}
+
+test "geodesic antimeridian poles and exact meridian arcs" {
+    // Crossing antimeridian eastward: 179.5°E -> 179.5°W is 1° (~111.319 km), bearing 90°E.
+    let west_of_180 = Point.new(179.5, 0.0)
+    let east_of_180 = Point.new(-179.5, 0.0)
+    let inv_am = geodesic_inverse(west_of_180, east_of_180)
+    assert approx_geo(inv_am.distance, 111_319.490_8, 1.0)
+    assert approx_geo(inv_am.initial_bearing, 90.0, 1.0e-6)
+    assert approx_geo(inv_am.final_bearing, 90.0, 1.0e-6)
+    assert approx_geo(haversine_distance(west_of_180, east_of_180), 111_195.08, 1.0)
+
+    // Direct destination crossing antimeridian wraps cleanly to negative longitude.
+    let crossed = geodesic_destination(west_of_180, 90.0, 222_638.981_6)
+    assert approx_geo(crossed.x, -178.5, 1.0e-4)
+    assert approx_geo(crossed.y, 0.0, 1.0e-6)
+
+    // Poles & exact WGS84 quarter/half meridians.
+    let eq = Point.new(0.0, 0.0)
+    let north_pole = Point.new(0.0, 90.0)
+    let south_pole = Point.new(0.0, -90.0)
+    // WGS84 quarter meridian = 10,001,965.7293 m; pole-to-pole = 20,003,931.4586 m.
+    assert approx_geo(geodesic_distance(eq, north_pole), 10_001_965.729_3, 1.0e-2)
+    assert approx_geo(geodesic_distance(north_pole, south_pole), 20_003_931.458_6, 1.0e-2)
+    assert approx_geo(geodesic_bearing(eq, north_pole), 0.0, 1.0e-6)
+    assert approx_geo(geodesic_bearing(north_pole, eq), 180.0, 1.0e-6)
+
+    // Equatorial antipodes (0, 0) <-> (180, 0): shortest path on oblate WGS84 goes over a pole!
+    let eq_anti = geodesic_inverse(Point.new(0.0, 0.0), Point.new(180.0, 0.0))
+    assert approx_geo(eq_anti.distance, 20_003_931.458_6, 0.5)
+
+    // Near-antipodal pairs across all 4 hemisphere/longitude quadrants inside Karney's astroid zone:
+    // every pair must converge to the shortest geodesic (< half-meridian) and round-trip via direct!
+    let near_pairs: Vec<(Point, Point)> = [
+        (Point.new(0.0, 0.0), Point.new(179.8, 0.1)),
+        (Point.new(0.0, 0.0), Point.new(179.8, -0.1)),
+        (Point.new(0.0, 0.0), Point.new(-179.8, 0.1)),
+        (Point.new(179.8, -0.1), Point.new(0.0, 0.0)),
+        (Point.new(2.0, 4.0), Point.new(-177.9, -4.05)),
+    ]
+    for (na, nb) in near_pairs {
+        let inv = geodesic_inverse(na, nb)
+        let dir = geodesic_direct(na, inv.initial_bearing, inv.distance)
+        assert dir.destination.approx_eq(nb, 1.0e-5)
+        assert inv.distance > 19_980_000.0 && inv.distance < 20_003_932.0
+    }
+}
+
+test "geodesic direct and inverse round-trip with initial and final bearings" {
+    let pairs: Vec<(Point, Point)> = [
+        (Point.new(-46.633308, -23.550520), Point.new(-43.172896, -22.906847)),
+        (Point.new(-74.006, 40.7128), Point.new(-0.1278, 51.5074)),
+        (Point.new(179.0, -17.0), Point.new(-178.5, -18.2)),
+        (Point.new(139.6917, 35.6895), Point.new(-122.4194, 37.7749)),
+    ]
+    for (origin, target) in pairs {
+        let inv = geodesic_inverse(origin, target)
+        let dir = geodesic_direct(origin, inv.initial_bearing, inv.distance)
+        assert dir.destination.approx_eq(target, 1.0e-6)
+        assert approx_geo(dir.final_bearing, inv.final_bearing, 1.0e-4)
+    }
+
+    // Upstream geo JFK destination test: 100 km NE of JFK.
+    let jfk = Point.new(-73.78, 40.64)
+    let ne = geodesic_destination(jfk, 45.0, 100_000.0)
+    assert ne.approx_eq(Point.new(-72.94, 41.27), 1.0e-2)
+
+    // Haversine bearing & intermediate midpoint (upstream geo vectors).
+    assert approx_geo(haversine_bearing(Point.new(9.0, 10.0), Point.new(9.5, 10.1)), 78.47, 1.0e-2)
+    let mid = haversine_intermediate(Point.new(10.0, 20.0), Point.new(125.0, 25.0), 0.5)
+    assert mid.approx_eq(Point.new(65.873_941_725_114_85, 37.618_093_168_885_99), 1.0e-6)
+}
+
+test "planar area chamberlain-duquette area spherical excess and centroids" {
+    // Planar Shoelace with hole (sign follows exterior regardless of hole winding).
+    let ext_ccw = LineString.new([
+        Coord.new(0.0, 0.0),
+        Coord.new(10.0, 0.0),
+        Coord.new(10.0, 10.0),
+        Coord.new(0.0, 10.0),
+        Coord.new(0.0, 0.0),
+    ])
+    let hole_cw = LineString.new([
+        Coord.new(2.0, 2.0),
+        Coord.new(2.0, 6.0),
+        Coord.new(6.0, 6.0),
+        Coord.new(6.0, 2.0),
+        Coord.new(2.0, 2.0),
+    ])
+    let hole_ccw = LineString.new([
+        Coord.new(2.0, 2.0),
+        Coord.new(6.0, 2.0),
+        Coord.new(6.0, 6.0),
+        Coord.new(2.0, 6.0),
+        Coord.new(2.0, 2.0),
+    ])
+    let poly_a = Polygon.new(ext_ccw.clone(), [hole_cw])
+    let poly_b = Polygon.new(ext_ccw, [hole_ccw])
+    assert approx_geo(signed_area_polygon(poly_a), 84.0, 1.0e-12)
+    assert approx_geo(signed_area_polygon(poly_b), 84.0, 1.0e-12)
+    assert approx_geo(unsigned_area_polygon(poly_a), 84.0, 1.0e-12)
+
+    // Chamberlain-Duquette exact georust/geo reference: O2 Arena in London (78,478 m^2).
+    let o2 = Polygon.from_exterior(LineString.new([
+        Coord.new(0.00388383, 51.501574),
+        Coord.new(0.00538587, 51.502278),
+        Coord.new(0.00553607, 51.503299),
+        Coord.new(0.00467777, 51.504181),
+        Coord.new(0.00327229, 51.504435),
+        Coord.new(0.00187754, 51.504168),
+        Coord.new(0.00087976, 51.503380),
+        Coord.new(0.00107288, 51.502324),
+        Coord.new(0.00185608, 51.501770),
+        Coord.new(0.00388383, 51.501574),
+    ]))
+    assert chamberlain_duquette_unsigned_area_polygon(o2).round() == 78_478.0
+    assert chamberlain_duquette_signed_area_polygon(o2).round() == 78_478.0
+
+    // Chamberlain-Duquette with 2 holes (exact georust/geo vector: 1208198651182.4727).
+    let geo_holes = Polygon.new(
+        LineString.new([
+            Coord.new(0.0, 0.0),
+            Coord.new(10.0, 0.0),
+            Coord.new(10.0, 10.0),
+            Coord.new(0.0, 10.0),
+            Coord.new(0.0, 0.0),
+        ]),
+        [
+            LineString.new([
+                Coord.new(1.0, 1.0),
+                Coord.new(2.0, 1.0),
+                Coord.new(2.0, 2.0),
+                Coord.new(1.0, 2.0),
+                Coord.new(1.0, 1.0),
+            ]),
+            LineString.new([
+                Coord.new(5.0, 5.0),
+                Coord.new(6.0, 5.0),
+                Coord.new(6.0, 6.0),
+                Coord.new(5.0, 6.0),
+                Coord.new(5.0, 5.0),
+            ]),
+        ],
+    )
+    assert approx_geo(chamberlain_duquette_signed_area_polygon(geo_holes), 1_208_198_651_182.472_7, 1.0)
+
+    // Spherical excess area of one octant of Earth (0,0)-(90,0)-(0,90)-(0,0) == pi/2 * R^2.
+    let octant = Polygon.from_exterior(LineString.new([
+        Coord.new(0.0, 0.0),
+        Coord.new(90.0, 0.0),
+        Coord.new(0.0, 90.0),
+        Coord.new(0.0, 0.0),
+    ]))
+    let expected_octant = std.f64.HALF_PI * MEAN_EARTH_RADIUS * MEAN_EARTH_RADIUS
+    assert approx_geo(spherical_excess_area_polygon(octant), expected_octant, 1.0)
+
+    // Centroids: Polygon with off-center hole -> exact weighted subtraction.
+    // Outer [0,10]^2 area=100, center=(5,5); hole [2,6]^2 area=16, center=(4,4).
+    // Centroid = (100*(5,5) - 16*(4,4)) / 84 = (436/84, 436/84).
+    let c_poly = centroid_polygon(poly_a) ?? Point.new(0.0, 0.0)
+    assert c_poly.approx_eq(Point.new(436.0 / 84.0, 436.0 / 84.0), 1.0e-12)
+
+    // Centroid of MultiLineString (upstream georust/geo vector).
+    let mls = MultiLineString.new([
+        LineString.new([Coord.new(0.0, 0.0), Coord.new(1.0, 10.0)]),
+        LineString.new([Coord.new(1.0, 10.0), Coord.new(2.0, 0.0), Coord.new(3.0, 1.0)]),
+        LineString.new([Coord.new(-12.0, -100.0), Coord.new(7.0, 8.0)]),
+    ])
+    let c_mls = centroid(.MultiLineString(mls)) ?? Point.new(0.0, 0.0)
+    assert c_mls.approx_eq(Point.new(-1.909_783_438_365_584_5, -37.683_866_439_745_714), 1.0e-10)
+
+    // Centroid dimensionality precedence in GeometryCollection (2D dominates 0D).
+    let gc = GeometryCollection.new([
+        .Rect(Rect.new(Coord.new(0.0, 0.0), Coord.new(1.0, 1.0))),
+        .Point(Point.new(9999.0, 9999.0)),
+    ])
+    let c_gc = centroid(.GeometryCollection(gc)) ?? Point.new(0.0, 0.0)
+    assert c_gc.approx_eq(Point.new(0.5, 0.5), 1.0e-12)
+}

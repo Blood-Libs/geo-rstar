@@ -1,0 +1,241 @@
+/// Tests for geometry primitives, `Aabb`/`Rect`, Shewchuk's exact `orient2d`,
+/// OGC polygon validation, and 2D affine transformations.
+namespace geo_rstar
+
+priv fn approx(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+test "primitives bounding_rect and emptiness" {
+    let p = Point.new(3.0, -4.5)
+    assert p.is_finite()
+    assert p.bounding_rect() == Rect.new(Coord.new(3.0, -4.5), Coord.new(3.0, -4.5))
+
+    let l = Line.new(Coord.new(5.0, 2.0), Coord.new(-1.0, 7.0))
+    assert l.bounding_rect() == Rect.new(Coord.new(-1.0, 2.0), Coord.new(5.0, 7.0))
+    assert l.midpoint() == Point.new(2.0, 4.5)
+
+    let empty_ls = LineString.empty()
+    assert empty_ls.is_empty()
+    assert empty_ls.is_closed()
+    assert empty_ls.bounding_rect() is .None
+
+    let open_poly = Polygon.from_exterior(LineString.new([
+        Coord.new(0.0, 0.0),
+        Coord.new(4.0, 0.0),
+        Coord.new(4.0, 3.0),
+        Coord.new(0.0, 3.0),
+    ]))
+    assert open_poly.exterior.len() == 5
+    assert open_poly.exterior.is_closed()
+    assert open_poly.bounding_rect() == .Some(Rect.new(Coord.new(0.0, 0.0), Coord.new(4.0, 3.0)))
+
+    let gc = GeometryCollection.new([
+        .Point(Point.new(-10.0, 2.0)),
+        .PointEmpty,
+        .Polygon(open_poly),
+    ])
+    assert !gc.is_empty()
+    assert gc.bounding_rect() == .Some(Rect.new(Coord.new(-10.0, 0.0), Coord.new(4.0, 3.0)))
+    assert Geometry.PointEmpty.is_empty()
+    assert Geometry.PointEmpty.bounding_rect() is .None
+}
+
+test "aabb operations and rstar issue 40 min_max_dist_2 regression" {
+    let empty = Aabb.empty()
+    assert empty.is_empty()
+    let pt_box = Aabb.from_point(Coord.new(1.0, -2.0))
+    assert !pt_box.is_empty()
+    assert empty.merged(pt_box) == pt_box
+    assert pt_box.merged(empty) == pt_box
+
+    let a = Aabb.from_bounds(0.0, 0.0, 4.0, 4.0)
+    let b = Aabb.from_bounds(2.0, 1.0, 6.0, 5.0)
+    assert a.intersects(b)
+    assert approx(a.area(), 16.0, 1.0e-12)
+    assert approx(a.intersection_area(b), 6.0, 1.0e-12)
+    assert approx(a.perimeter_value(), 8.0, 1.0e-12)
+    assert a.contains_point(Coord.new(2.0, 2.0))
+    assert a.contains_point(Coord.new(-0.0, -0.0))
+    assert approx(a.distance_2(Coord.new(7.0, 8.0)), 25.0, 1.0e-12)
+
+    // Minmax distance squared matches distance to the minimax corner.
+    let box2 = Aabb.from_bounds(0.7018702292340033, 0.2121617955083932, 0.7297749764202988, 0.23020869735094462)
+    let q = Coord.new(0.6950876013070484, 0.220750082121574)
+    let expected_corner = Coord.new(0.7018702292340033, 0.23020869735094462)
+    assert approx(box2.min_max_dist_2(q), euclidean_distance_sq_coord(expected_corner, q), 1.0e-18)
+}
+
+test "orient2d exact adaptive predicate on near-collinear and large coordinates" {
+    let a = Coord.new(0.0, 0.0)
+    let b = Coord.new(10.0, 0.0)
+    assert orient2d(a, b, Coord.new(5.0, 1.0)) is .CounterClockwise
+    assert orient2d(a, b, Coord.new(5.0, -1.0)) is .Clockwise
+    assert orient2d(a, b, Coord.new(5.0, 0.0)) is .Collinear
+
+    // Classic Shewchuk near-collinear stress cases where naive float arithmetic fails.
+    let p0 = Coord.new(0.5, 0.5)
+    let p1 = Coord.new(12.0, 12.0)
+    let p2 = Coord.new(24.0, 24.0)
+    assert orient2d(p0, p1, p2) is .Collinear
+
+    // Sub-ULP perturbation off diagonal at large coordinates:
+    // (0, 0) -> (1e8, 1e8) -> (1e8 + 1e-7, 1e8) is strictly Clockwise;
+    // (0, 0) -> (1e8, 1e8) -> (1e8, 1e8 + 1e-7) is strictly CounterClockwise.
+    let big = 1.0e8
+    let eps = 1.0e-7
+    assert orient2d(Coord.new(0.0, 0.0), Coord.new(big, big), Coord.new(big + eps, big)) is .Clockwise
+    assert orient2d(Coord.new(0.0, 0.0), Coord.new(big, big), Coord.new(big, big + eps)) is .CounterClockwise
+
+    // Near-collinear with exact algebraic sign:
+    // a = (0, 0), b = (1 + 2^-52, 1), c = (1, 1 - 2^-52)
+    // det = (1 + e)*(1 - e) - 1*1 = -e^2 < 0 -> Clockwise!
+    // Naive float computes (1+e)*(1-e) == 1.0 -> 0.0 (Collinear), Shewchuk gets Clockwise!
+    let e = std.f64.EPSILON
+    let q_a = Coord.new(0.0, 0.0)
+    let q_b = Coord.new(1.0 + e, 1.0)
+    let q_c = Coord.new(1.0, 1.0 - e)
+    assert orient2d(q_a, q_b, q_c) is .Clockwise
+    assert orient2d(q_a, q_c, q_b) is .CounterClockwise
+
+    // Exact collinearity with power-of-two shifted coordinates:
+    // a = (1e12, 1e12), b = (1e12 + 1.0, 1e12 + 1.0), c = (1e12 + 2.0, 1e12 + 2.0)
+    let base = 1.0e12
+    assert orient2d(
+        Coord.new(base, base),
+        Coord.new(base + 1.0, base + 1.0),
+        Coord.new(base + 2.0, base + 2.0),
+    ) is .Collinear
+}
+
+test "polygon ogc validation" {
+    let valid = Polygon.new(
+        LineString.new([
+            Coord.new(0.0, 0.0),
+            Coord.new(10.0, 0.0),
+            Coord.new(10.0, 10.0),
+            Coord.new(0.0, 10.0),
+            Coord.new(0.0, 0.0),
+        ]),
+        [
+            LineString.new([
+                Coord.new(2.0, 2.0),
+                Coord.new(2.0, 4.0),
+                Coord.new(4.0, 4.0),
+                Coord.new(4.0, 2.0),
+                Coord.new(2.0, 2.0),
+            ]),
+            LineString.new([
+                Coord.new(6.0, 6.0),
+                Coord.new(6.0, 8.0),
+                Coord.new(8.0, 8.0),
+                Coord.new(8.0, 6.0),
+                Coord.new(6.0, 6.0),
+            ]),
+        ],
+    )
+    assert valid.is_valid()
+
+    // Bowtie self-intersecting polygon must fail.
+    let bowtie = Polygon.from_exterior(LineString.new([
+        Coord.new(0.0, 0.0),
+        Coord.new(10.0, 10.0),
+        Coord.new(10.0, 0.0),
+        Coord.new(0.0, 10.0),
+        Coord.new(0.0, 0.0),
+    ]))
+    assert !bowtie.is_valid()
+    let err1 = try { bowtie.validate()? }
+    assert err1 == .Err(.SelfIntersectingRing)
+
+    // Hole outside exterior must fail.
+    let bad_hole = Polygon.new(
+        LineString.new([
+            Coord.new(0.0, 0.0),
+            Coord.new(10.0, 0.0),
+            Coord.new(10.0, 10.0),
+            Coord.new(0.0, 10.0),
+            Coord.new(0.0, 0.0),
+        ]),
+        [
+            LineString.new([
+                Coord.new(20.0, 20.0),
+                Coord.new(22.0, 20.0),
+                Coord.new(22.0, 22.0),
+                Coord.new(20.0, 22.0),
+                Coord.new(20.0, 20.0),
+            ]),
+        ],
+    )
+    let err2 = try { bad_hole.validate()? }
+    assert err2 == .Err(.HoleOutsideExterior)
+
+    // Unclosed raw ring fails `validate_ring`.
+    let unclosed = LineString.new([
+        Coord.new(0.0, 0.0),
+        Coord.new(1.0, 0.0),
+        Coord.new(1.0, 1.0),
+        Coord.new(0.0, 1.0),
+    ])
+    let err3 = try { validate_ring(unclosed)? }
+    assert err3 == .Err(.RingNotClosed)
+}
+
+test "affine transformations translate scale rotate and compose" {
+    let rect = Rect.new(Coord.new(0.0, 0.0), Coord.new(4.0, 2.0))
+    let poly_g = Geometry.Polygon(rect.to_polygon())
+
+    // Translate preserves area and shifts centroid by (dx, dy).
+    let moved = translate(poly_g, 10.0, -5.0)
+    assert approx(unsigned_area(moved), 8.0, 1.0e-12)
+    let c_moved = centroid(moved) ?? Point.new(0.0, 0.0)
+    assert c_moved.approx_eq(Point.new(12.0, -4.0), 1.0e-12)
+
+    // Scale multiplies area by |sx * sy|.
+    let scaled = scale_around(poly_g, 3.0, 2.0, Coord.new(2.0, 1.0))
+    assert approx(unsigned_area(scaled), 48.0, 1.0e-12)
+    let c_scaled = centroid(scaled) ?? Point.new(0.0, 0.0)
+    assert c_scaled.approx_eq(Point.new(2.0, 1.0), 1.0e-12)
+
+    // Rotate 90° CCW around origin maps (4, 0) -> (0, 4) and preserves area.
+    let rot90 = rotate_deg(.Point(Point.new(4.0, 0.0)), 90.0)
+    match rot90 {
+        .Point(p) => assert p.approx_eq(Point.new(0.0, 4.0), 1.0e-12),
+        _ => assert false,
+    }
+
+    // Rotate 90° four times returns to original coordinates.
+    let t90 = AffineTransform.rotation_around_deg(90.0, Coord.new(2.0, 1.0))
+    let t360 = t90.compose(t90).compose(t90).compose(t90)
+    let back = affine_transform(poly_g, t360)
+    assert approx(unsigned_area(back), 8.0, 1.0e-12)
+    match back {
+        .Polygon(p) => assert p.exterior.coords[0].approx_eq(Coord.new(0.0, 0.0), 1.0e-12),
+        _ => assert false,
+    }
+}
+
+test "orient2d cyclic symmetry and antisymmetry property" (seed: u64, mut t: std.Tape) {
+    for _: u64 in 0..25 {
+        let ax = (t.pick(2000).to_i64() - 1000).to_f64() * 0.125
+        let ay = (t.pick(2000).to_i64() - 1000).to_f64() * 0.125
+        let bx = (t.pick(2000).to_i64() - 1000).to_f64() * 0.125
+        let by = (t.pick(2000).to_i64() - 1000).to_f64() * 0.125
+        let cx = (t.pick(2000).to_i64() - 1000).to_f64() * 0.125
+        let cy = (t.pick(2000).to_i64() - 1000).to_f64() * 0.125
+        let a = Coord.new(ax, ay)
+        let b = Coord.new(bx, by)
+        let c = Coord.new(cx, cy)
+        let o_abc = orient2d(a, b, c)
+        let o_bca = orient2d(b, c, a)
+        let o_cab = orient2d(c, a, b)
+        let o_acb = orient2d(a, c, b)
+        assert o_abc == o_bca
+        assert o_abc == o_cab
+        match o_abc {
+            .CounterClockwise => assert o_acb is .Clockwise,
+            .Clockwise => assert o_acb is .CounterClockwise,
+            .Collinear => assert o_acb is .Collinear,
+        }
+    }
+}

@@ -1,0 +1,359 @@
+/// Geometry simplification algorithms:
+/// - Ramer-Douglas-Peucker (`simplify_rdp_*`)
+/// - Visvalingam-Whyatt (`simplify_vw_*`) using a min-heap priority queue (`std.BinaryHeap<std.Reverse<...>>`)
+/// - Topology-preserving Visvalingam-Whyatt (`simplify_vw_preserve_*`) backed by our `RTree`
+namespace geo_rstar
+
+// -----------------------------------------------------------------------------
+// Ramer-Douglas-Peucker (RDP)
+// -----------------------------------------------------------------------------
+
+priv const RDP_LINESTRING_MIN: u64 = 2
+priv const RDP_POLYGON_MIN: u64 = 4
+
+priv fn rdp_rec(
+    coords: [Coord],
+    start: u64,
+    end: u64,
+    epsilon: f64,
+    min_keep: u64,
+    mut simplified_len: u64,
+    mut keep: Vec<bool>,
+) {
+    if end <= start + 1 { return }
+    let seg = Line { start: coords[start], end: coords[end] }
+    let farthest_idx = start
+    let farthest_dist = 0.0
+    for i in (start + 1)..end {
+        let d = point_to_line_distance(coords[i], seg)
+        if d >= farthest_dist {
+            farthest_dist = d
+            farthest_idx = i
+        }
+    }
+    if farthest_dist > epsilon {
+        rdp_rec(coords, start, farthest_idx, epsilon, min_keep, mut simplified_len, mut keep)
+        rdp_rec(coords, farthest_idx, end, epsilon, min_keep, mut simplified_len, mut keep)
+    } else {
+        let culled = end - start - 1
+        if simplified_len >= min_keep + culled {
+            for i in (start + 1)..end {
+                keep[i] = false
+            }
+            simplified_len -= culled
+        }
+    }
+}
+
+priv fn rdp_indices(coords: [Coord], epsilon: f64, min_keep: u64) -> Vec<u64> {
+    let n = coords.len
+    if n <= 2 || epsilon <= 0.0 {
+        let all: Vec<u64> = Vec.with_capacity<u64>(n)
+        for i in 0..n { all.push(i) }
+        return all
+    }
+    let keep: Vec<bool> = Vec.filled<bool>(n, true)
+    let simplified_len = n
+    rdp_rec(coords, 0, n - 1, epsilon, min_keep, mut simplified_len, mut keep)
+    let out: Vec<u64> = Vec.with_capacity<u64>(simplified_len)
+    for i in 0..n {
+        if keep[i] { out.push(i) }
+    }
+    out
+}
+
+/// Returns retained vertex indices of `ls` under Ramer-Douglas-Peucker simplification.
+pub fn simplify_rdp_linestring_idx(ls: LineString, epsilon: f64) -> Vec<u64> {
+    rdp_indices(ls.coords.view_of(), epsilon, RDP_LINESTRING_MIN)
+}
+
+/// Simplifies a `LineString` using Ramer-Douglas-Peucker with tolerance `epsilon`.
+pub fn simplify_rdp_linestring(ls: LineString, epsilon: f64) -> LineString {
+    let idxs = simplify_rdp_linestring_idx(ls, epsilon)
+    let out: Vec<Coord> = Vec.with_capacity<Coord>(idxs.len())
+    for i in idxs { out.push(ls.coords[i]) }
+    LineString { coords: move out }
+}
+
+/// Simplifies a `Polygon` (exterior and all interior rings) using Ramer-Douglas-Peucker,
+/// keeping at least 4 coordinates per closed ring.
+pub fn simplify_rdp_polygon(poly: Polygon, epsilon: f64) -> Polygon {
+    let ext_idxs = rdp_indices(poly.exterior.coords.view_of(), epsilon, RDP_POLYGON_MIN)
+    let ext_coords: Vec<Coord> = Vec.with_capacity<Coord>(ext_idxs.len())
+    for i in ext_idxs { ext_coords.push(poly.exterior.coords[i]) }
+
+    let holes: Vec<LineString> = Vec.with_capacity<LineString>(poly.interiors.len())
+    for hole in poly.interiors {
+        let h_idxs = rdp_indices(hole.coords.view_of(), epsilon, RDP_POLYGON_MIN)
+        let hc: Vec<Coord> = Vec.with_capacity<Coord>(h_idxs.len())
+        for i in h_idxs { hc.push(hole.coords[i]) }
+        holes.push(LineString { coords: move hc })
+    }
+    Polygon.new(LineString { coords: move ext_coords }, move holes)
+}
+
+/// Simplifies a `MultiLineString` using Ramer-Douglas-Peucker.
+pub fn simplify_rdp_multilinestring(mls: MultiLineString, epsilon: f64) -> MultiLineString {
+    let out: Vec<LineString> = Vec.with_capacity<LineString>(mls.lines.len())
+    for ls in mls.lines { out.push(simplify_rdp_linestring(ls, epsilon)) }
+    MultiLineString { lines: move out }
+}
+
+/// Simplifies a `MultiPolygon` using Ramer-Douglas-Peucker.
+pub fn simplify_rdp_multipolygon(mp: MultiPolygon, epsilon: f64) -> MultiPolygon {
+    let out: Vec<Polygon> = Vec.with_capacity<Polygon>(mp.polygons.len())
+    for poly in mp.polygons { out.push(simplify_rdp_polygon(poly, epsilon)) }
+    MultiPolygon { polygons: move out }
+}
+
+// -----------------------------------------------------------------------------
+// Visvalingam-Whyatt (standard & R*-tree topology-preserving)
+// -----------------------------------------------------------------------------
+
+@derive(Copy, Eq, Ord, Show)
+priv struct VwScore {
+    priv area: f64
+    priv current: u64
+    priv left: u64
+    priv right: u64
+    priv intersector: bool
+}
+
+/// Unsigned area of triangle `(a, b, c)`, shifted by the vertex opposite the longest side
+/// for numerical stability (matching `georust/geo`).
+@inline
+priv fn triangle_unsigned_area(a: Coord, b: Coord, c: Coord) -> f64 {
+    let ab = (b.x - a.x).hypot(b.y - a.y)
+    let bc = (c.x - b.x).hypot(c.y - b.y)
+    let ca = (a.x - c.x).hypot(a.y - c.y)
+    let (o, p, q) = if bc >= ab && bc >= ca {
+        (a, b, c)
+    } else if ca >= ab {
+        (b, c, a)
+    } else {
+        (c, a, b)
+    }
+    let ux = p.x - o.x
+    let uy = p.y - o.y
+    let vx = q.x - o.x
+    let vy = q.y - o.y
+    0.5 * (ux * vy - uy * vx).abs()
+}
+
+priv fn vw_indices_raw(coords: [Coord], epsilon: f64, min_keep: u64) -> Vec<u64> {
+    let n = coords.len
+    if n < 3 || epsilon <= 0.0 || n <= min_keep {
+        let all: Vec<u64> = Vec.with_capacity<u64>(n)
+        for i in 0..n { all.push(i) }
+        return all
+    }
+
+    // Doubly-linked list via index arrays (`n` = sentinel meaning "none", `alive[i]` marks retained).
+    let prev_idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    let next_idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    let alive: Vec<bool> = Vec.filled<bool>(n, true)
+    for i in 0..n {
+        prev_idx.push(if i == 0 { n } else { i - 1 })
+        next_idx.push(i + 1)
+    }
+
+    let pq: std.BinaryHeap<std.Reverse<VwScore>> = std.BinaryHeap.with_capacity<std.Reverse<VwScore>>(n)
+    for i in 1..(n - 1) {
+        let area = triangle_unsigned_area(coords[i - 1], coords[i], coords[i + 1])
+        pq.push(std.Reverse.new<VwScore>(VwScore {
+            area,
+            current: i,
+            left: i - 1,
+            right: i + 1,
+            intersector: false,
+        }))
+    }
+
+    let remaining = n
+    while pq.pop() is .Some(rev) {
+        let s = std.Reverse.into_inner<VwScore>(move rev)
+        if s.area > epsilon || remaining <= min_keep { break }
+        if !alive[s.current] { continue }
+        let l = prev_idx[s.current]
+        let r = next_idx[s.current]
+        if l != s.left || r != s.right { continue }
+
+        // Remove `s.current` from linked list.
+        alive[s.current] = false
+        remaining -= 1
+        let ll = prev_idx[l]
+        let rr = next_idx[r]
+        next_idx[l] = r
+        prev_idx[r] = l
+
+        // Recompute left neighbor triangle `(ll, l, r)` if valid.
+        if ll < n && r < n {
+            let area_l = triangle_unsigned_area(coords[ll], coords[l], coords[r])
+            pq.push(std.Reverse.new<VwScore>(VwScore {
+                area: area_l,
+                current: l,
+                left: ll,
+                right: r,
+                intersector: false,
+            }))
+        }
+        // Recompute right neighbor triangle `(l, r, rr)` if valid.
+        if l < n && rr < n {
+            let area_r = triangle_unsigned_area(coords[l], coords[r], coords[rr])
+            pq.push(std.Reverse.new<VwScore>(VwScore {
+                area: area_r,
+                current: r,
+                left: l,
+                right: rr,
+                intersector: false,
+            }))
+        }
+    }
+
+    let out: Vec<u64> = Vec.with_capacity<u64>(remaining)
+    for i in 0..n {
+        if alive[i] { out.push(i) }
+    }
+    out
+}
+
+/// Returns retained vertex indices of `ls` under Visvalingam-Whyatt simplification
+/// (`epsilon` is the minimum triangle area threshold).
+pub fn simplify_vw_linestring_idx(ls: LineString, epsilon: f64) -> Vec<u64> {
+    vw_indices_raw(ls.coords.view_of(), epsilon, RDP_LINESTRING_MIN)
+}
+
+/// Simplifies a `LineString` using the Visvalingam-Whyatt algorithm.
+pub fn simplify_vw_linestring(ls: LineString, epsilon: f64) -> LineString {
+    let idxs = simplify_vw_linestring_idx(ls, epsilon)
+    let out: Vec<Coord> = Vec.with_capacity<Coord>(idxs.len())
+    for i in idxs { out.push(ls.coords[i]) }
+    LineString { coords: move out }
+}
+
+/// Simplifies a `Polygon` using the Visvalingam-Whyatt algorithm, retaining at least 4 vertices per ring.
+pub fn simplify_vw_polygon(poly: Polygon, epsilon: f64) -> Polygon {
+    let ext_idxs = vw_indices_raw(poly.exterior.coords.view_of(), epsilon, RDP_POLYGON_MIN)
+    let ext_coords: Vec<Coord> = Vec.with_capacity<Coord>(ext_idxs.len())
+    for i in ext_idxs { ext_coords.push(poly.exterior.coords[i]) }
+
+    let holes: Vec<LineString> = Vec.with_capacity<LineString>(poly.interiors.len())
+    for hole in poly.interiors {
+        let h_idxs = vw_indices_raw(hole.coords.view_of(), epsilon, RDP_POLYGON_MIN)
+        let hc: Vec<Coord> = Vec.with_capacity<Coord>(h_idxs.len())
+        for i in h_idxs { hc.push(hole.coords[i]) }
+        holes.push(LineString { coords: move hc })
+    }
+    Polygon.new(LineString { coords: move ext_coords }, move holes)
+}
+
+/// Checks if replacing `(left, current, right)` with `(left, right)` intersects any non-adjacent
+/// segment indexed in `tree` (using `locate_in_envelope_intersecting`).
+priv fn vw_tree_intersects(
+    tree: RTree<CachedEnvelope<Line>>,
+    a: Coord,
+    b: Coord,
+    c: Coord,
+) -> bool {
+    let cand_seg = Line { start: a, end: c }
+    let tri_box = Aabb.from_point(a).merged(Aabb.from_point(b)).merged(Aabb.from_point(c))
+    let nearby = tree.locate_in_envelope_intersecting(tri_box)
+    for ce in nearby {
+        let s = ce.item
+        if s.start != a && s.start != c && s.end != a && s.end != c {
+            if intersects_line_line(cand_seg, s) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Topology-preserving Visvalingam-Whyatt simplification for a `LineString`, using our `RTree`
+/// to detect self-intersections (matching `georust/geo::SimplifyVwPreserve`).
+pub fn simplify_vw_preserve_linestring(ls: LineString, epsilon: f64) -> LineString {
+    let n = ls.coords.len()
+    if n < 3 || epsilon <= 0.0 {
+        return ls.clone()
+    }
+    let segs: Vec<CachedEnvelope<Line>> = Vec.with_capacity<CachedEnvelope<Line>>(n - 1)
+    for i in 0..(n - 1) {
+        segs.push(CachedEnvelope.new<Line>(Line { start: ls.coords[i], end: ls.coords[i + 1] }))
+    }
+    let tree = RTree.bulk_load<CachedEnvelope<Line>>(move segs)
+
+    let prev_idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    let next_idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    let alive: Vec<bool> = Vec.filled<bool>(n, true)
+    for i in 0..n {
+        prev_idx.push(if i == 0 { n } else { i - 1 })
+        next_idx.push(i + 1)
+    }
+
+    let pq: std.BinaryHeap<std.Reverse<VwScore>> = std.BinaryHeap.with_capacity<std.Reverse<VwScore>>(n)
+    for i in 1..(n - 1) {
+        let area = triangle_unsigned_area(ls.coords[i - 1], ls.coords[i], ls.coords[i + 1])
+        pq.push(std.Reverse.new<VwScore>(VwScore {
+            area,
+            current: i,
+            left: i - 1,
+            right: i + 1,
+            intersector: false,
+        }))
+    }
+
+    let counter = n
+    while pq.pop() is .Some(rev) {
+        let s = std.Reverse.into_inner<VwScore>(move rev)
+        if s.area > epsilon || counter <= 2 { break }
+        if !alive[s.current] { continue }
+        let l = prev_idx[s.current]
+        let r = next_idx[s.current]
+        if l != s.left || r != s.right { continue }
+
+        let is_intersector = vw_tree_intersects(tree, ls.coords[l], ls.coords[s.current], ls.coords[r])
+        if is_intersector && counter <= 4 { break }
+
+        alive[s.current] = false
+        counter -= 1
+        let ll = prev_idx[l]
+        let rr = next_idx[r]
+        next_idx[l] = r
+        prev_idx[r] = l
+
+        let _ = tree.remove(CachedEnvelope.new<Line>(Line { start: ls.coords[l], end: ls.coords[s.current] }))
+        let _ = tree.remove(CachedEnvelope.new<Line>(Line { start: ls.coords[s.current], end: ls.coords[r] }))
+        tree.insert(CachedEnvelope.new<Line>(Line { start: ls.coords[l], end: ls.coords[r] }))
+
+        if ll < n && r < n {
+            let area_l = if is_intersector && l < s.current {
+                -epsilon
+            } else {
+                triangle_unsigned_area(ls.coords[ll], ls.coords[l], ls.coords[r])
+            }
+            pq.push(std.Reverse.new<VwScore>(VwScore {
+                area: area_l,
+                current: l,
+                left: ll,
+                right: r,
+                intersector: false,
+            }))
+        }
+        if l < n && rr < n {
+            let area_r = triangle_unsigned_area(ls.coords[l], ls.coords[r], ls.coords[rr])
+            pq.push(std.Reverse.new<VwScore>(VwScore {
+                area: area_r,
+                current: r,
+                left: l,
+                right: rr,
+                intersector: false,
+            }))
+        }
+    }
+
+    let out: Vec<Coord> = Vec.with_capacity<Coord>(counter)
+    for i in 0..n {
+        if alive[i] { out.push(ls.coords[i]) }
+    }
+    LineString { coords: move out }
+}

@@ -1,0 +1,280 @@
+/// Exact adaptive-precision 2D orientation predicate (`orient2d`) based on Jonathan Shewchuk's
+/// adaptive floating-point expansion arithmetic ("Adaptive Precision Floating-Point Arithmetic
+/// and Fast Robust Geometric Predicates", Discrete & Computational Geometry 18(3), 1997).
+///
+/// Uses IEEE-754 non-contracted arithmetic and explicit `std.f64.fma` for exact two-product error
+/// terms, guaranteeing mathematically exact orientation sign even for nearly collinear points.
+namespace geo_rstar
+
+/// Orientation of three 2D points `(a, b, c)`.
+@derive(Copy, Eq, Show)
+pub enum Orientation {
+    CounterClockwise
+    Clockwise
+    Collinear
+}
+
+/// Winding order of a closed 2D ring.
+@derive(Copy, Eq, Show)
+pub enum WindingOrder {
+    CounterClockwise
+    Clockwise
+    Collinear
+}
+
+// Error bounds for Shewchuk's adaptive orient2d (IEEE-754 binary64, epsilon = 2^-53).
+priv const SHEWCHUK_EPS: f64 = 1.110_223_024_625_156_5e-16
+priv const CCWERRBOUND_A: f64 = (3.0 + 16.0 * SHEWCHUK_EPS) * SHEWCHUK_EPS
+priv const CCWERRBOUND_B: f64 = (2.0 + 12.0 * SHEWCHUK_EPS) * SHEWCHUK_EPS
+priv const CCWERRBOUND_C: f64 = (9.0 + 64.0 * SHEWCHUK_EPS) * SHEWCHUK_EPS * SHEWCHUK_EPS
+priv const RESULTERRBOUND: f64 = (3.0 + 8.0 * SHEWCHUK_EPS) * SHEWCHUK_EPS
+
+/// Exact error-free transformation for `a + b = x + y` (`|y| <= 0.5 ulp(x)`).
+@inline
+priv fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let x = a + b
+    let b_virt = x - a
+    let a_virt = x - b_virt
+    let b_round = b - b_virt
+    let a_round = a - a_virt
+    (x, a_round + b_round)
+}
+
+/// Exact error-free transformation for `a - b = x + y`.
+@inline
+priv fn two_diff(a: f64, b: f64) -> (f64, f64) {
+    let x = a - b
+    let b_virt = a - x
+    let a_virt = x + b_virt
+    let b_round = b_virt - b
+    let a_round = a - a_virt
+    (x, a_round + b_round)
+}
+
+/// Exact error-free transformation for `a * b = x + y` using IEEE-754 single-rounded `fma`.
+@inline
+priv fn two_product(a: f64, b: f64) -> (f64, f64) {
+    let x = a * b
+    let y = std.f64.fma(a, b, -x)
+    (x, y)
+}
+
+/// Exact difference of two two-component expansions `(a1 + a0) - (b1 + b0)` into 4-component `[x0..x3]`
+/// (Shewchuk's `Two_Two_Diff`).
+@inline
+priv fn two_two_diff(a1: f64, a0: f64, b1: f64, b0: f64) -> [f64; 4] {
+    let (i, x0) = two_diff(a0, b0)
+    let (j, mid0) = two_sum(a1, i)
+    let (k, x1) = two_diff(mid0, b1)
+    let (x3, x2) = two_sum(j, k)
+    [x0, x1, x2, x3]
+}
+
+/// Exact sum of two non-overlapping expansions `e[0..elen]` and `f[0..flen]` with zero elimination.
+/// Writes the result into `h` and returns its length (at least 1).
+priv fn fast_expansion_sum_zeroelim(
+    e: [f64],
+    elen: u64,
+    f: [f64],
+    flen: u64,
+    mut h: [f64; 16],
+) -> u64 {
+    let eindex: u64 = 0
+    let findex: u64 = 0
+    let enow = e[0]
+    let fnow = f[0]
+    let q: f64 = 0.0
+    if (fnow > enow) == (fnow > -enow) {
+        q = enow
+        eindex = 1
+    } else {
+        q = fnow
+        findex = 1
+    }
+    let hindex: u64 = 0
+    if eindex < elen && findex < flen {
+        enow = e[eindex]
+        fnow = f[findex]
+        if (fnow > enow) == (fnow > -enow) {
+            let (qnew, hh) = two_sum(enow, q)
+            q = qnew
+            eindex += 1
+            if hh != 0.0 {
+                h[hindex] = hh
+                hindex += 1
+            }
+        } else {
+            let (qnew, hh) = two_sum(fnow, q)
+            q = qnew
+            findex += 1
+            if hh != 0.0 {
+                h[hindex] = hh
+                hindex += 1
+            }
+        }
+        while eindex < elen && findex < flen {
+            enow = e[eindex]
+            fnow = f[findex]
+            if (fnow > enow) == (fnow > -enow) {
+                let (qnew, hh) = two_sum(q, enow)
+                q = qnew
+                eindex += 1
+                if hh != 0.0 {
+                    h[hindex] = hh
+                    hindex += 1
+                }
+            } else {
+                let (qnew, hh) = two_sum(q, fnow)
+                q = qnew
+                findex += 1
+                if hh != 0.0 {
+                    h[hindex] = hh
+                    hindex += 1
+                }
+            }
+        }
+    }
+    while eindex < elen {
+        let (qnew, hh) = two_sum(q, e[eindex])
+        q = qnew
+        eindex += 1
+        if hh != 0.0 {
+            h[hindex] = hh
+            hindex += 1
+        }
+    }
+    while findex < flen {
+        let (qnew, hh) = two_sum(q, f[findex])
+        q = qnew
+        findex += 1
+        if hh != 0.0 {
+            h[hindex] = hh
+            hindex += 1
+        }
+    }
+    if q != 0.0 || hindex == 0 {
+        h[hindex] = q
+        hindex += 1
+    }
+    hindex
+}
+
+/// Sums the components of an expansion to obtain its floating-point estimate.
+@inline
+priv fn estimate(e: [f64], elen: u64) -> f64 {
+    let q = e[0]
+    for i in 1..elen {
+        q += e[i]
+    }
+    q
+}
+
+/// Exact adaptive stage (Stages B, C, D) of Shewchuk's `orient2d`.
+priv fn orient2d_adapt(pa: Coord, pb: Coord, pc: Coord, detsum: f64) -> f64 {
+    let acx = pa.x - pc.x
+    let bcx = pb.x - pc.x
+    let acy = pa.y - pc.y
+    let bcy = pb.y - pc.y
+
+    let (detleft, detlefttail) = two_product(acx, bcy)
+    let (detright, detrighttail) = two_product(acy, bcx)
+
+    let b_arr: [f64; 4] = two_two_diff(detleft, detlefttail, detright, detrighttail)
+    let det = estimate(b_arr, 4)
+    let errbound = CCWERRBOUND_B * detsum
+    if det >= errbound || -det >= errbound {
+        return det
+    }
+
+    let (_, acxtail) = two_diff(pa.x, pc.x)
+    let (_, bcxtail) = two_diff(pb.x, pc.x)
+    let (_, acytail) = two_diff(pa.y, pc.y)
+    let (_, bcytail) = two_diff(pb.y, pc.y)
+
+    if acxtail == 0.0 && acytail == 0.0 && bcxtail == 0.0 && bcytail == 0.0 {
+        return det
+    }
+
+    errbound = CCWERRBOUND_C * detsum + RESULTERRBOUND * det.abs()
+    det += (acx * bcytail + bcy * acxtail) - (acy * bcxtail + bcx * acytail)
+    if det >= errbound || -det >= errbound {
+        return det
+    }
+
+    let (s1, s0) = two_product(acxtail, bcy)
+    let (t1, t0) = two_product(acytail, bcx)
+    let u: [f64; 4] = two_two_diff(s1, s0, t1, t0)
+    let c1: [f64; 16] = [0.0; 16]
+    let c1length = fast_expansion_sum_zeroelim(b_arr, 4, u, 4, mut c1)
+
+    let (s1b, s0b) = two_product(acx, bcytail)
+    let (t1b, t0b) = two_product(acy, bcxtail)
+    let ub: [f64; 4] = two_two_diff(s1b, s0b, t1b, t0b)
+    let c2: [f64; 16] = [0.0; 16]
+    let c2length = fast_expansion_sum_zeroelim(c1, c1length, ub, 4, mut c2)
+
+    let (s1c, s0c) = two_product(acxtail, bcytail)
+    let (t1c, t0c) = two_product(acytail, bcxtail)
+    let uc: [f64; 4] = two_two_diff(s1c, s0c, t1c, t0c)
+    let d: [f64; 16] = [0.0; 16]
+    let dlength = fast_expansion_sum_zeroelim(c2, c2length, uc, 4, mut d)
+
+    d[dlength - 1]
+}
+
+/// Computes the exact adaptive-precision 2D orientation determinant of `(pa, pb, pc)`:
+/// - positive (`> 0.0`) iff `(pa, pb, pc)` are counter-clockwise (left turn),
+/// - negative (`< 0.0`) iff `(pa, pb, pc)` are clockwise (right turn),
+/// - zero (`0.0`) iff collinear.
+pub fn orient2d_value(pa: Coord, pb: Coord, pc: Coord) -> f64 {
+    let detleft = (pa.x - pc.x) * (pb.y - pc.y)
+    let detright = (pa.y - pc.y) * (pb.x - pc.x)
+    let det = detleft - detright
+
+    let detsum: f64 = if detleft > 0.0 {
+        if detright <= 0.0 {
+            return det
+        } else {
+            detleft + detright
+        }
+    } else if detleft < 0.0 {
+        if detright >= 0.0 {
+            return det
+        } else {
+            -detleft - detright
+        }
+    } else {
+        return det
+    }
+
+    let errbound = CCWERRBOUND_A * detsum
+    if det >= errbound || -det >= errbound {
+        return det
+    }
+
+    orient2d_adapt(pa, pb, pc, detsum)
+}
+
+/// Exact robust 2D orientation predicate for three coordinates `(a, b, c)`.
+pub fn orient2d(a: Coord, b: Coord, c: Coord) -> Orientation {
+    let v = orient2d_value(a, b, c)
+    if v > 0.0 {
+        .CounterClockwise
+    } else if v < 0.0 {
+        .Clockwise
+    } else {
+        .Collinear
+    }
+}
+
+/// Determines the winding order of a closed `LineString` ring.
+pub fn ring_winding_order(ring: LineString) -> WindingOrder {
+    let area = ring_signed_area(ring)
+    if area > 0.0 {
+        .CounterClockwise
+    } else if area < 0.0 {
+        .Clockwise
+    } else {
+        .Collinear
+    }
+}

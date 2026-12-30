@@ -1,0 +1,493 @@
+/// Well-Known Text (WKT, OGC Simple Feature Access 1.2) parser and formatter.
+/// Supports `POINT`, `LINESTRING`, `POLYGON`, `MULTIPOINT` (both parenthesized and shorthand),
+/// `MULTILINESTRING`, `MULTIPOLYGON`, `GEOMETRYCOLLECTION`, and all `EMPTY` variants.
+namespace geo_rstar
+
+/// Errors returned while parsing WKT text.
+@derive(Eq, Show)
+pub enum WktError {
+    UnexpectedEof { at: u64 }
+    UnexpectedToken { at: u64, expected: str, found: str }
+    InvalidNumber { at: u64 }
+    UnknownGeometryType { at: u64, name: str }
+    TrailingInput { at: u64 }
+}
+
+// -----------------------------------------------------------------------------
+// WKT Parser
+// -----------------------------------------------------------------------------
+
+priv fn is_wkt_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_num_char(b: u8) -> bool {
+    (b >= '0' && b <= '9') || b == '-' || b == '+' || b == '.' || b == 'e' || b == 'E'
+}
+
+priv fn ascii_upper(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn eq_ascii_icase(bytes: [u8], start: u64, end: u64, target_upper: str) -> bool {
+    let tb: [u8] = target_upper
+    if end - start != tb.len { return false }
+    for i in 0..tb.len {
+        if ascii_upper(bytes[start + i]) != tb[i] { return false }
+    }
+    true
+}
+
+priv fn skip_wkt_ws(bytes: [u8], mut pos: u64) {
+    while pos < bytes.len && is_wkt_ws(bytes[pos]) {
+        pos += 1
+    }
+}
+
+priv fn read_word_bounds(bytes: [u8], mut pos: u64) -> (u64, u64) fails { WktError } {
+    skip_wkt_ws(bytes, mut pos)
+    if pos >= bytes.len { fail .UnexpectedEof { at: pos } }
+    let start = pos
+    while pos < bytes.len && is_ascii_alpha(bytes[pos]) {
+        pos += 1
+    }
+    if pos == start {
+        let ch = std.text.from_scalar(bytes[pos].to_u32())
+        fail .UnexpectedToken { at: pos, expected: "identifier", found: ch }
+    }
+    (start, pos)
+}
+
+priv fn try_consume_empty(bytes: [u8], mut pos: u64) -> bool {
+    let saved = pos
+    skip_wkt_ws(bytes, mut pos)
+    let start = pos
+    while pos < bytes.len && is_ascii_alpha(bytes[pos]) {
+        pos += 1
+    }
+    if eq_ascii_icase(bytes, start, pos, "EMPTY") {
+        true
+    } else {
+        pos = saved
+        false
+    }
+}
+
+priv fn expect_byte(bytes: [u8], mut pos: u64, ch: u8) fails { WktError } {
+    skip_wkt_ws(bytes, mut pos)
+    if pos >= bytes.len { fail .UnexpectedEof { at: pos } }
+    if bytes[pos] != ch {
+        let exp = std.text.from_scalar(ch.to_u32())
+        let got = std.text.from_scalar(bytes[pos].to_u32())
+        fail .UnexpectedToken { at: pos, expected: exp, found: got }
+    }
+    pos += 1
+}
+
+priv fn peek_byte(bytes: [u8], pos: u64) -> Option<u8> {
+    let p = pos
+    skip_wkt_ws(bytes, mut p)
+    if p < bytes.len { .Some(bytes[p]) } else { .None }
+}
+
+priv fn parse_wkt_f64(bytes: [u8], mut pos: u64) -> f64 fails { WktError } {
+    skip_wkt_ws(bytes, mut pos)
+    if pos >= bytes.len { fail .UnexpectedEof { at: pos } }
+    let start = pos
+    while pos < bytes.len && is_num_char(bytes[pos]) {
+        pos += 1
+    }
+    if pos == start {
+        fail .InvalidNumber { at: start }
+    }
+    let v = try { std.num.parse_f64_bytes(bytes[start..pos])? } catch {
+        std.Malformed { .. } => fail .InvalidNumber { at: start },
+    }
+    if !v.is_finite() {
+        fail .InvalidNumber { at: start }
+    }
+    v
+}
+
+priv fn parse_wkt_coord(bytes: [u8], mut pos: u64) -> Coord fails { WktError } {
+    let x = parse_wkt_f64(bytes, mut pos)?
+    let y = parse_wkt_f64(bytes, mut pos)?
+    Coord { x, y }
+}
+
+priv fn parse_wkt_coord_seq(bytes: [u8], mut pos: u64) -> Vec<Coord> fails { WktError } {
+    expect_byte(bytes, mut pos, '(')?
+    let coords: Vec<Coord> = []
+    coords.push(parse_wkt_coord(bytes, mut pos)?)
+    while true {
+        match peek_byte(bytes, pos) {
+            .Some(',') => {
+                expect_byte(bytes, mut pos, ',')?
+                coords.push(parse_wkt_coord(bytes, mut pos)?)
+            },
+            .Some(')') => {
+                expect_byte(bytes, mut pos, ')')?
+                break
+            },
+            .Some(b) => {
+                let got = std.text.from_scalar(b.to_u32())
+                fail .UnexpectedToken { at: pos, expected: "`,` or `)`", found: got }
+            },
+            .None => fail .UnexpectedEof { at: pos },
+        }
+    }
+    coords
+}
+
+priv fn parse_wkt_polygon_body(bytes: [u8], mut pos: u64) -> Polygon fails { WktError } {
+    if try_consume_empty(bytes, mut pos) {
+        return Polygon.empty()
+    }
+    expect_byte(bytes, mut pos, '(')?
+    let ext_coords = parse_wkt_coord_seq(bytes, mut pos)?
+    let holes: Vec<LineString> = []
+    while true {
+        match peek_byte(bytes, pos) {
+            .Some(',') => {
+                expect_byte(bytes, mut pos, ',')?
+                let hc = parse_wkt_coord_seq(bytes, mut pos)?
+                holes.push(LineString { coords: move hc })
+            },
+            .Some(')') => {
+                expect_byte(bytes, mut pos, ')')?
+                break
+            },
+            .Some(b) => {
+                let got = std.text.from_scalar(b.to_u32())
+                fail .UnexpectedToken { at: pos, expected: "`,` or `)`", found: got }
+            },
+            .None => fail .UnexpectedEof { at: pos },
+        }
+    }
+    Polygon.new(LineString { coords: move ext_coords }, move holes)
+}
+
+priv fn parse_wkt_geometry(bytes: [u8], mut pos: u64) -> Geometry fails { WktError } {
+    let (wstart, wend) = read_word_bounds(bytes, mut pos)?
+
+    if eq_ascii_icase(bytes, wstart, wend, "POINT") {
+        if try_consume_empty(bytes, mut pos) {
+            return .PointEmpty
+        }
+        expect_byte(bytes, mut pos, '(')?
+        let c = parse_wkt_coord(bytes, mut pos)?
+        expect_byte(bytes, mut pos, ')')?
+        return .Point(c.to_point())
+    }
+
+    if eq_ascii_icase(bytes, wstart, wend, "LINESTRING") {
+        if try_consume_empty(bytes, mut pos) {
+            return .LineString(LineString.empty())
+        }
+        let coords = parse_wkt_coord_seq(bytes, mut pos)?
+        return .LineString(LineString { coords: move coords })
+    }
+
+    if eq_ascii_icase(bytes, wstart, wend, "POLYGON") {
+        return .Polygon(parse_wkt_polygon_body(bytes, mut pos)?)
+    }
+
+    if eq_ascii_icase(bytes, wstart, wend, "MULTIPOINT") {
+        if try_consume_empty(bytes, mut pos) {
+            return .MultiPoint(MultiPoint.empty())
+        }
+        expect_byte(bytes, mut pos, '(')?
+        let pts: Vec<Point> = []
+        while true {
+            if try_consume_empty(bytes, mut pos) {
+                // Skip empty member inside MultiPoint per OGC WKT.
+            } else if peek_byte(bytes, pos) is .Some('(') {
+                expect_byte(bytes, mut pos, '(')?
+                let c = parse_wkt_coord(bytes, mut pos)?
+                expect_byte(bytes, mut pos, ')')?
+                pts.push(c.to_point())
+            } else {
+                let c = parse_wkt_coord(bytes, mut pos)?
+                pts.push(c.to_point())
+            }
+            match peek_byte(bytes, pos) {
+                .Some(',') => expect_byte(bytes, mut pos, ',')?,
+                .Some(')') => {
+                    expect_byte(bytes, mut pos, ')')?
+                    break
+                },
+                .Some(b) => {
+                    let got = std.text.from_scalar(b.to_u32())
+                    fail .UnexpectedToken { at: pos, expected: "`,` or `)`", found: got }
+                },
+                .None => fail .UnexpectedEof { at: pos },
+            }
+        }
+        return .MultiPoint(MultiPoint { points: move pts })
+    }
+
+    if eq_ascii_icase(bytes, wstart, wend, "MULTILINESTRING") {
+        if try_consume_empty(bytes, mut pos) {
+            return .MultiLineString(MultiLineString.empty())
+        }
+        expect_byte(bytes, mut pos, '(')?
+        let lines: Vec<LineString> = []
+        while true {
+            if try_consume_empty(bytes, mut pos) {
+                lines.push(LineString.empty())
+            } else {
+                let coords = parse_wkt_coord_seq(bytes, mut pos)?
+                lines.push(LineString { coords: move coords })
+            }
+            match peek_byte(bytes, pos) {
+                .Some(',') => expect_byte(bytes, mut pos, ',')?,
+                .Some(')') => {
+                    expect_byte(bytes, mut pos, ')')?
+                    break
+                },
+                .Some(b) => {
+                    let got = std.text.from_scalar(b.to_u32())
+                    fail .UnexpectedToken { at: pos, expected: "`,` or `)`", found: got }
+                },
+                .None => fail .UnexpectedEof { at: pos },
+            }
+        }
+        return .MultiLineString(MultiLineString { lines: move lines })
+    }
+
+    if eq_ascii_icase(bytes, wstart, wend, "MULTIPOLYGON") {
+        if try_consume_empty(bytes, mut pos) {
+            return .MultiPolygon(MultiPolygon.empty())
+        }
+        expect_byte(bytes, mut pos, '(')?
+        let polys: Vec<Polygon> = []
+        while true {
+            polys.push(parse_wkt_polygon_body(bytes, mut pos)?)
+            match peek_byte(bytes, pos) {
+                .Some(',') => expect_byte(bytes, mut pos, ',')?,
+                .Some(')') => {
+                    expect_byte(bytes, mut pos, ')')?
+                    break
+                },
+                .Some(b) => {
+                    let got = std.text.from_scalar(b.to_u32())
+                    fail .UnexpectedToken { at: pos, expected: "`,` or `)`", found: got }
+                },
+                .None => fail .UnexpectedEof { at: pos },
+            }
+        }
+        return .MultiPolygon(MultiPolygon { polygons: move polys })
+    }
+
+    if eq_ascii_icase(bytes, wstart, wend, "GEOMETRYCOLLECTION") {
+        if try_consume_empty(bytes, mut pos) {
+            return .GeometryCollection(GeometryCollection.empty())
+        }
+        expect_byte(bytes, mut pos, '(')?
+        let geoms: Vec<Geometry> = []
+        while true {
+            geoms.push(parse_wkt_geometry(bytes, mut pos)?)
+            match peek_byte(bytes, pos) {
+                .Some(',') => expect_byte(bytes, mut pos, ',')?,
+                .Some(')') => {
+                    expect_byte(bytes, mut pos, ')')?
+                    break
+                },
+                .Some(b) => {
+                    let got = std.text.from_scalar(b.to_u32())
+                    fail .UnexpectedToken { at: pos, expected: "`,` or `)`", found: got }
+                },
+                .None => fail .UnexpectedEof { at: pos },
+            }
+        }
+        return .GeometryCollection(GeometryCollection { geometries: move geoms })
+    }
+
+    let name = std.text.from_utf8_lossy(bytes[wstart..wend])
+    fail .UnknownGeometryType { at: wstart, name }
+}
+
+/// Parses a WKT string into a `Geometry`.
+pub fn parse_wkt(text: str) -> Geometry fails { WktError } {
+    let bytes: [u8] = text
+    let pos: u64 = 0
+    let geom = parse_wkt_geometry(bytes, mut pos)?
+    skip_wkt_ws(bytes, mut pos)
+    if pos < bytes.len {
+        fail .TrailingInput { at: pos }
+    }
+    geom
+}
+
+// -----------------------------------------------------------------------------
+// WKT Formatter
+// -----------------------------------------------------------------------------
+
+priv fn push_wkt_num(mut out: str, v: f64) {
+    if v == 0.0 {
+        out.push("0")
+    } else {
+        std.text.push_f64_shortest_compact(mut out, v)
+    }
+}
+
+priv fn push_wkt_coord(mut out: str, c: Coord) {
+    push_wkt_num(mut out, c.x)
+    out.push(" ")
+    push_wkt_num(mut out, c.y)
+}
+
+priv fn push_wkt_coord_seq(mut out: str, coords: [Coord]) {
+    out.push("(")
+    for i in 0..coords.len {
+        if i > 0 { out.push(", ") }
+        push_wkt_coord(mut out, coords[i])
+    }
+    out.push(")")
+}
+
+priv fn push_wkt_polygon_body(mut out: str, poly: Polygon) {
+    if poly.is_empty() {
+        out.push("EMPTY")
+        return
+    }
+    out.push("(")
+    push_wkt_coord_seq(mut out, poly.exterior.coords.view_of())
+    for hole in poly.interiors {
+        out.push(", ")
+        push_wkt_coord_seq(mut out, hole.coords.view_of())
+    }
+    out.push(")")
+}
+
+priv fn push_wkt_geometry(mut out: str, g: Geometry) {
+    match g {
+        .Point(p) => {
+            out.push("POINT (")
+            push_wkt_coord(mut out, p.coord())
+            out.push(")")
+        },
+        .PointEmpty => out.push("POINT EMPTY"),
+        .Line(l) => {
+            out.push("LINESTRING (")
+            push_wkt_coord(mut out, l.start)
+            out.push(", ")
+            push_wkt_coord(mut out, l.end)
+            out.push(")")
+        },
+        .LineString(ls) => {
+            if ls.is_empty() {
+                out.push("LINESTRING EMPTY")
+            } else {
+                out.push("LINESTRING ")
+                push_wkt_coord_seq(mut out, ls.coords.view_of())
+            }
+        },
+        .Polygon(poly) => {
+            if poly.is_empty() {
+                out.push("POLYGON EMPTY")
+            } else {
+                out.push("POLYGON ")
+                push_wkt_polygon_body(mut out, poly)
+            }
+        },
+        .Rect(r) => {
+            out.push("POLYGON ")
+            push_wkt_polygon_body(mut out, r.to_polygon())
+        },
+        .MultiPoint(mp) => {
+            if mp.points.is_empty() {
+                out.push("MULTIPOINT EMPTY")
+            } else {
+                out.push("MULTIPOINT (")
+                for i in 0..mp.points.len() {
+                    if i > 0 { out.push(", ") }
+                    out.push("(")
+                    push_wkt_coord(mut out, mp.points[i].coord())
+                    out.push(")")
+                }
+                out.push(")")
+            }
+        },
+        .MultiLineString(mls) => {
+            if mls.lines.is_empty() {
+                out.push("MULTILINESTRING EMPTY")
+            } else {
+                out.push("MULTILINESTRING (")
+                for i in 0..mls.lines.len() {
+                    if i > 0 { out.push(", ") }
+                    if mls.lines[i].is_empty() {
+                        out.push("EMPTY")
+                    } else {
+                        push_wkt_coord_seq(mut out, mls.lines[i].coords.view_of())
+                    }
+                }
+                out.push(")")
+            }
+        },
+        .MultiPolygon(mp) => {
+            if mp.polygons.is_empty() {
+                out.push("MULTIPOLYGON EMPTY")
+            } else {
+                out.push("MULTIPOLYGON (")
+                for i in 0..mp.polygons.len() {
+                    if i > 0 { out.push(", ") }
+                    push_wkt_polygon_body(mut out, mp.polygons[i])
+                }
+                out.push(")")
+            }
+        },
+        .GeometryCollection(gc) => {
+            if gc.geometries.is_empty() {
+                out.push("GEOMETRYCOLLECTION EMPTY")
+            } else {
+                out.push("GEOMETRYCOLLECTION (")
+                for i in 0..gc.geometries.len() {
+                    if i > 0 { out.push(", ") }
+                    push_wkt_geometry(mut out, gc.geometries[i])
+                }
+                out.push(")")
+            }
+        },
+    }
+}
+
+/// Formats any `Geometry` into canonical OGC Well-Known Text (WKT).
+pub fn to_wkt(g: Geometry) -> str {
+    let out = ""
+    push_wkt_geometry(mut out, g)
+    out
+}
+
+/// Formats a `Point` as WKT.
+pub fn Point.to_wkt(p: Point) -> str {
+    to_wkt(.Point(p))
+}
+
+/// Formats a `LineString` as WKT.
+pub fn LineString.to_wkt(ls: LineString) -> str {
+    let out = ""
+    if ls.is_empty() {
+        out.push("LINESTRING EMPTY")
+    } else {
+        out.push("LINESTRING ")
+        push_wkt_coord_seq(mut out, ls.coords.view_of())
+    }
+    out
+}
+
+/// Formats a `Polygon` as WKT.
+pub fn Polygon.to_wkt(poly: Polygon) -> str {
+    let out = ""
+    if poly.is_empty() {
+        out.push("POLYGON EMPTY")
+    } else {
+        out.push("POLYGON ")
+        push_wkt_polygon_body(mut out, poly)
+    }
+    out
+}
