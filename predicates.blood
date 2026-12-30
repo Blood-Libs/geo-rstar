@@ -161,6 +161,7 @@ priv fn fast_expansion_sum_zeroelim(
 }
 
 /// Sums the components of an expansion to obtain its floating-point estimate.
+@overflow(wrap)
 @inline
 priv fn estimate(e: [f64], elen: u64) -> f64 {
     let q = e[0]

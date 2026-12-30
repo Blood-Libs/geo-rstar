@@ -11,10 +11,35 @@ namespace geo_rstar
 priv const RDP_LINESTRING_MIN: u64 = 2
 priv const RDP_POLYGON_MIN: u64 = 4
 
+/// Cold overflow-safe fallback for `rdp_find_farthest` near IEEE-754 limits.
+@cold
+@overflow(wrap)
+priv fn rdp_find_farthest_slow(
+    coords: [Coord],
+    start: u64,
+    end: u64,
+    a: Coord,
+    b: Coord,
+    epsilon: f64,
+) -> (u64, bool) {
+    let seg = Line { start: a, end: b }
+    let farthest_idx = start
+    let farthest_dist = 0.0
+    for i in (start + 1u64)..end {
+        let d = point_to_line_distance(coords[i], seg)
+        if d >= farthest_dist {
+            farthest_dist = d
+            farthest_idx = i
+        }
+    }
+    (farthest_idx, farthest_dist > epsilon)
+}
+
 /// Finds the farthest point index in `(start + 1)..end` from segment `(coords[start], coords[end])`
 /// and returns `(farthest_idx, exceeds_epsilon)`.
 /// Uses a fast squared-distance inner loop (zero `hypot`/`sqrt`/division per vertex), falling back
 /// to overflow-safe `point_to_line_distance` only when coordinates approach IEEE-754 extremes.
+@overflow(wrap)
 @inline
 priv fn rdp_find_farthest(
     coords: [Coord],
@@ -36,13 +61,14 @@ priv fn rdp_find_farthest(
         let by = b.y
         let farthest_idx = start
         let farthest_d2 = 0.0
-        let overflowed = for i in (start + 1)..end {
+        let i: u64 = start + 1u64
+        while i < end {
             let p = coords[i]
             let px = p.x - ax
             let py = p.y - ay
             let p_sq = px * px + py * py
             if !(p_sq < 1.0e200) {
-                break true
+                return rdp_find_farthest_slow(coords, start, end, a, b, epsilon)
             }
             let dot = px * dx + py * dy
             let d2: f64 = if dot <= 0.0 {
@@ -59,58 +85,49 @@ priv fn rdp_find_farthest(
                 farthest_d2 = d2
                 farthest_idx = i
             }
-        } else {
-            false
+            i += 1u64
         }
-        if !overflowed {
-            return (farthest_idx, farthest_d2 > eps_sq)
-        }
+        return (farthest_idx, farthest_d2 > eps_sq)
     }
-    let seg = Line { start: a, end: b }
-    let farthest_idx = start
-    let farthest_dist = 0.0
-    for i in (start + 1)..end {
-        let d = point_to_line_distance(coords[i], seg)
-        if d >= farthest_dist {
-            farthest_dist = d
-            farthest_idx = i
-        }
-    }
-    (farthest_idx, farthest_dist > epsilon)
+    rdp_find_farthest_slow(coords, start, end, a, b, epsilon)
 }
 
 /// Iterative Ramer-Douglas-Peucker into a 64-bit bitmask for polylines with `<= 64` vertices
 /// (zero temporary heap allocations). Returns `(keep_mask, retained_count)`.
+@overflow(wrap)
 priv fn rdp_mask_small(coords: [Coord], epsilon: f64, min_keep: u64) -> (u64, u64) {
     let n = coords.len
     let eps_sq = epsilon * epsilon
-    let keep_mask: u64 = if n == 64 { std.u64.MAX } else { (1u64 << n) - 1u64 }
+    let keep_mask: u64 = if n == 64u64 { std.u64.MAX } else { (1u64 << n) - 1u64 }
     let simplified_len = n
 
     let st_lo: [u64; 64] = [0u64; 64]
     let st_hi: [u64; 64] = [0u64; 64]
-    let sp: u64 = 1
-    st_lo[0] = 0
-    st_hi[0] = n - 1
+    let sp: u64 = 1u64
+    st_lo[0u64] = 0u64
+    st_hi[0u64] = n - 1u64
 
-    while sp > 0 {
-        sp -= 1
+    while sp > 0u64 {
+        sp -= 1u64
         let start = st_lo[sp]
         let end = st_hi[sp]
-        if end <= start + 1 { continue }
         let (farthest_idx, exceeds) = rdp_find_farthest(coords, start, end, epsilon, eps_sq)
         if exceeds {
-            // Push right first so left is popped first (exact DFS order parity).
-            st_lo[sp] = farthest_idx
-            st_hi[sp] = end
-            sp += 1
-            st_lo[sp] = start
-            st_hi[sp] = farthest_idx
-            sp += 1
+            // Push right first so left is popped first (exact DFS order parity); skip trivial 2-pt spans.
+            if end > farthest_idx + 1u64 {
+                st_lo[sp] = farthest_idx
+                st_hi[sp] = end
+                sp += 1u64
+            }
+            if farthest_idx > start + 1u64 {
+                st_lo[sp] = start
+                st_hi[sp] = farthest_idx
+                sp += 1u64
+            }
         } else {
-            let culled = end - start - 1
+            let culled = end - start - 1u64
             if simplified_len >= min_keep + culled {
-                let clear_bits: u64 = ((1u64 << culled) - 1u64) << (start + 1)
+                let clear_bits: u64 = ((1u64 << culled) - 1u64) << (start + 1u64)
                 keep_mask = keep_mask & (std.u64.MAX ^ clear_bits)
                 simplified_len -= culled
             }
@@ -121,6 +138,7 @@ priv fn rdp_mask_small(coords: [Coord], epsilon: f64, min_keep: u64) -> (u64, u6
 
 /// Iterative Ramer-Douglas-Peucker for arbitrary-length polylines using an explicit stack of
 /// `(start, end)` index pairs and a `keep: Vec<bool>` bitmap (zero recursive sub-vectors).
+@overflow(wrap)
 priv fn rdp_keep_large(coords: [Coord], epsilon: f64, min_keep: u64) -> (Vec<bool>, u64) {
     let n = coords.len
     let eps_sq = epsilon * epsilon
@@ -129,46 +147,49 @@ priv fn rdp_keep_large(coords: [Coord], epsilon: f64, min_keep: u64) -> (Vec<boo
 
     let st_lo: [u64; 64] = [0u64; 64]
     let st_hi: [u64; 64] = [0u64; 64]
-    let sp: u64 = 1
-    st_lo[0] = 0
-    st_hi[0] = n - 1
+    let sp: u64 = 1u64
+    st_lo[0u64] = 0u64
+    st_hi[0u64] = n - 1u64
     let ov_lo: Vec<u64> = []
     let ov_hi: Vec<u64> = []
 
-    while sp > 0 || !ov_lo.is_empty() {
-        let start: u64 = 0
-        let end: u64 = 0
+    while sp > 0u64 || !ov_lo.is_empty() {
+        let start: u64 = 0u64
+        let end: u64 = 0u64
         if !ov_lo.is_empty() {
-            start = ov_lo.try_pop() ?? 0
-            end = ov_hi.try_pop() ?? 0
+            start = ov_lo.try_pop() ?? 0u64
+            end = ov_hi.try_pop() ?? 0u64
         } else {
-            sp -= 1
+            sp -= 1u64
             start = st_lo[sp]
             end = st_hi[sp]
         }
-        if end <= start + 1 { continue }
         let (farthest_idx, exceeds) = rdp_find_farthest(coords, start, end, epsilon, eps_sq)
         if exceeds {
-            if sp < 64 && ov_lo.is_empty() {
-                st_lo[sp] = farthest_idx
-                st_hi[sp] = end
-                sp += 1
-            } else {
-                ov_lo.push(farthest_idx)
-                ov_hi.push(end)
+            if end > farthest_idx + 1u64 {
+                if sp < 64u64 && ov_lo.is_empty() {
+                    st_lo[sp] = farthest_idx
+                    st_hi[sp] = end
+                    sp += 1u64
+                } else {
+                    ov_lo.push(farthest_idx)
+                    ov_hi.push(end)
+                }
             }
-            if sp < 64 && ov_lo.is_empty() {
-                st_lo[sp] = start
-                st_hi[sp] = farthest_idx
-                sp += 1
-            } else {
-                ov_lo.push(start)
-                ov_hi.push(farthest_idx)
+            if farthest_idx > start + 1u64 {
+                if sp < 64u64 && ov_lo.is_empty() {
+                    st_lo[sp] = start
+                    st_hi[sp] = farthest_idx
+                    sp += 1u64
+                } else {
+                    ov_lo.push(start)
+                    ov_hi.push(farthest_idx)
+                }
             }
         } else {
-            let culled = end - start - 1
+            let culled = end - start - 1u64
             if simplified_len >= min_keep + culled {
-                for i in (start + 1)..end {
+                for i in (start + 1u64)..end {
                     keep[i] = false
                 }
                 simplified_len -= culled
@@ -178,47 +199,49 @@ priv fn rdp_keep_large(coords: [Coord], epsilon: f64, min_keep: u64) -> (Vec<boo
     (keep, simplified_len)
 }
 
+@overflow(wrap)
 priv fn rdp_indices(coords: [Coord], epsilon: f64, min_keep: u64) -> Vec<u64> {
     let n = coords.len
-    if n <= 2 || epsilon <= 0.0 {
+    if n <= 2u64 || epsilon <= 0.0 {
         let all: Vec<u64> = Vec.with_capacity<u64>(n)
-        for i in 0..n { all.push(i) }
+        for i in 0u64..n { all.push(i) }
         return all
     }
-    if n <= 64 {
+    if n <= 64u64 {
         let (mask, kept) = rdp_mask_small(coords, epsilon, min_keep)
         let out: Vec<u64> = Vec.with_capacity<u64>(kept)
-        for i in 0..n {
-            if (mask & (1u64 << i)) != 0 { out.push(i) }
+        for i in 0u64..n {
+            if (mask & (1u64 << i)) != 0u64 { out.push(i) }
         }
         return out
     }
     let (keep, simplified_len) = rdp_keep_large(coords, epsilon, min_keep)
     let out: Vec<u64> = Vec.with_capacity<u64>(simplified_len)
-    for i in 0..n {
+    for i in 0u64..n {
         if keep[i] { out.push(i) }
     }
     out
 }
 
+@overflow(wrap)
 priv fn rdp_coords(coords: [Coord], epsilon: f64, min_keep: u64) -> Vec<Coord> {
     let n = coords.len
-    if n <= 2 || epsilon <= 0.0 {
+    if n <= 2u64 || epsilon <= 0.0 {
         let all: Vec<Coord> = Vec.with_capacity<Coord>(n)
-        for i in 0..n { all.push(coords[i]) }
+        for i in 0u64..n { all.push(coords[i]) }
         return all
     }
-    if n <= 64 {
+    if n <= 64u64 {
         let (mask, kept) = rdp_mask_small(coords, epsilon, min_keep)
         let out: Vec<Coord> = Vec.with_capacity<Coord>(kept)
-        for i in 0..n {
-            if (mask & (1u64 << i)) != 0 { out.push(coords[i]) }
+        for i in 0u64..n {
+            if (mask & (1u64 << i)) != 0u64 { out.push(coords[i]) }
         }
         return out
     }
     let (keep, simplified_len) = rdp_keep_large(coords, epsilon, min_keep)
     let out: Vec<Coord> = Vec.with_capacity<Coord>(simplified_len)
-    for i in 0..n {
+    for i in 0u64..n {
         if keep[i] { out.push(coords[i]) }
     }
     out

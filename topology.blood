@@ -64,35 +64,62 @@ pub fn lines_properly_cross(a: Line, b: Line) -> bool {
 
 /// Computes exact `CoordPos` (`Inside`, `OnBoundary`, or `Outside`) of `coord` relative to a
 /// closed `LineString` ring using the winding number algorithm with exact boundary detection,
-/// single-load Y-straddle fast skip, X-side rejection, and Shewchuk `orient2d` only for straddling edges.
+/// 4-wide unrolled Y-fast-skip (deferring all `.x` loads until an edge straddles or touches `cy`),
+/// X-side rejection, and Shewchuk `orient2d_value` only for straddling edges.
+@overflow(wrap)
+@inline
 pub fn coord_pos_relative_to_ring(coord: Coord, ring: LineString) -> CoordPos {
-    let n = ring.coords.len()
-    if n == 0 { return .Outside }
-    let c0 = ring.coords[0]
-    if n == 1 {
+    let cs: [Coord] = ring.coords.view_of()
+    let n: u64 = cs.len
+    if n == 0u64 { return .Outside }
+    let c0 = cs[0u64]
+    if n == 1u64 {
         return if coord == c0 { .OnBoundary } else { .Outside }
     }
     let cx = coord.x
     let cy = coord.y
-    let sx = c0.x
     let sy = c0.y
     let s_le = sy <= cy
     let winding: i64 = 0
-    for i in 1..n {
-        let e = ring.coords[i]
-        let ey = e.y
+    let i: u64 = 1u64
+    while i < n {
+        if i + 3u64 < n {
+            if !s_le {
+                let y0 = cs[i].y
+                let y1 = cs[i + 1u64].y
+                let y2 = cs[i + 2u64].y
+                let y3 = cs[i + 3u64].y
+                if y0 > cy && y1 > cy && y2 > cy && y3 > cy {
+                    sy = y3
+                    i += 4u64
+                    continue
+                }
+            } else if sy < cy {
+                let y0 = cs[i].y
+                let y1 = cs[i + 1u64].y
+                let y2 = cs[i + 2u64].y
+                let y3 = cs[i + 3u64].y
+                if y0 < cy && y1 < cy && y2 < cy && y3 < cy {
+                    sy = y3
+                    i += 4u64
+                    continue
+                }
+            }
+        }
+        let ey = cs[i].y
         let e_le = ey <= cy
         if s_le != e_le {
-            let ex = e.x
+            let sx = cs[i - 1u64].x
+            let ex = cs[i].x
             if s_le {
                 // Upward crossing: sy <= cy < ey
                 if sx > cx && ex > cx {
                     winding += 1
                 } else if !(sx < cx && ex < cx) {
-                    let o = orient2d(Coord { x: sx, y: sy }, e, coord)
-                    if o is .CounterClockwise {
+                    let det = orient2d_value(Coord { x: sx, y: sy }, Coord { x: ex, y: ey }, coord)
+                    if det > 0.0 {
                         winding += 1
-                    } else if o is .Collinear && value_in_between(cx, sx, ex) {
+                    } else if det == 0.0 && value_in_between(cx, sx, ex) {
                         return .OnBoundary
                     }
                 }
@@ -101,30 +128,28 @@ pub fn coord_pos_relative_to_ring(coord: Coord, ring: LineString) -> CoordPos {
                 if sx > cx && ex > cx {
                     winding -= 1
                 } else if !(sx < cx && ex < cx) {
-                    let o = orient2d(Coord { x: sx, y: sy }, e, coord)
-                    if o is .Clockwise {
+                    let det = orient2d_value(Coord { x: sx, y: sy }, Coord { x: ex, y: ey }, coord)
+                    if det < 0.0 {
                         winding -= 1
-                    } else if o is .Collinear && value_in_between(cx, sx, ex) {
+                    } else if det == 0.0 && value_in_between(cx, sx, ex) {
                         return .OnBoundary
                     }
                 }
             }
-            sx = ex
         } else if s_le && ey == cy {
-            let ex = e.x
+            let ex = cs[i].x
             if sy == cy {
+                let sx = cs[i - 1u64].x
                 if value_in_between(cx, sx, ex) {
                     return .OnBoundary
                 }
             } else if cx == ex {
                 return .OnBoundary
             }
-            sx = ex
-        } else {
-            sx = e.x
         }
         sy = ey
         s_le = e_le
+        i += 1u64
     }
     if winding == 0 { .Outside } else { .Inside }
 }
@@ -133,23 +158,22 @@ pub fn coord_pos_relative_to_ring(coord: Coord, ring: LineString) -> CoordPos {
 /// - Strictly inside exterior and outside all holes -> `Inside`
 /// - On exterior boundary or on any hole boundary -> `OnBoundary`
 /// - Outside exterior or strictly inside a hole -> `Outside`
+@inline
 pub fn point_in_polygon_pos(p: Point, poly: Polygon) -> CoordPos {
-    if poly.is_empty() { return .Outside }
-    let c = p.coord()
-    match coord_pos_relative_to_ring(c, poly.exterior) {
-        .Outside => .Outside,
-        .OnBoundary => .OnBoundary,
-        .Inside => {
-            for hole in poly.interiors {
-                match coord_pos_relative_to_ring(c, hole) {
-                    .Outside => (),
-                    .OnBoundary => return .OnBoundary,
-                    .Inside => return .Outside,
-                }
-            }
-            .Inside
-        },
+    if poly.exterior.coords.is_empty() { return .Outside }
+    let c = Coord { x: p.x, y: p.y }
+    let ext_pos = coord_pos_relative_to_ring(c, poly.exterior)
+    if poly.interiors.is_empty() || !(ext_pos is .Inside) {
+        return ext_pos
     }
+    for hole in poly.interiors {
+        match coord_pos_relative_to_ring(c, hole) {
+            .Outside => (),
+            .OnBoundary => return .OnBoundary,
+            .Inside => return .Outside,
+        }
+    }
+    .Inside
 }
 
 /// OGC `Contains` for Polygon-Point: `true` iff `p` is strictly in the interior of `poly`
@@ -579,6 +603,7 @@ priv fn coord_xy_lt(a: Coord, b: Coord) -> bool {
     a.x < b.x || (a.x == b.x && a.y < b.y)
 }
 
+@overflow(wrap)
 priv fn sort_coords_xy(mut pts: Vec<Coord>) {
     let n = pts.len()
     if n <= 1 { return }
@@ -674,10 +699,12 @@ priv fn sort_coords_xy(mut pts: Vec<Coord>) {
 
 /// Computes the 2D convex hull of a slice of coordinates using Andrew's monotone chain algorithm.
 /// Returns a closed counter-clockwise `Polygon` (or empty `Polygon` if input is empty).
+@overflow(wrap)
 pub fn convex_hull_coords(coords: [Coord]) -> Polygon {
     if coords.len == 0 { return Polygon.empty() }
     let pts: Vec<Coord> = Vec.with_capacity<Coord>(coords.len)
-    for c in coords {
+    for i in 0u64..coords.len {
+        let c = coords[i]
         if c.is_finite() { pts.push(c) }
     }
     if pts.is_empty() { return Polygon.empty() }
@@ -685,50 +712,57 @@ pub fn convex_hull_coords(coords: [Coord]) -> Polygon {
     sort_coords_xy(mut pts)
 
     // Deduplicate identical consecutive points in-place.
-    let w: u64 = 1
-    for i in 1..pts.len() {
-        if pts[i] != pts[w - 1] {
-            pts[w] = pts[i]
-            w += 1
+    let w: u64 = 1u64
+    let plen: u64 = pts.len()
+    let prev = pts[0u64]
+    for i in 1u64..plen {
+        let cur = pts[i]
+        if cur != prev {
+            pts[w] = cur
+            prev = cur
+            w += 1u64
         }
     }
     pts.truncate(w)
 
-    let n = pts.len()
-    if n == 1 {
-        let p0 = pts[0]
+    let n = w
+    if n == 1u64 {
+        let p0 = pts[0u64]
         return Polygon { exterior: LineString { coords: [p0, p0, p0, p0] }, interiors: [] }
     }
-    if n == 2 {
-        let p0 = pts[0]
-        let p1 = pts[1]
+    if n == 2u64 {
+        let p0 = pts[0u64]
+        let p1 = pts[1u64]
         return Polygon { exterior: LineString { coords: [p0, p1, p0] }, interiors: [] }
     }
 
     // Build lower and upper hull into a single `Vec<Coord>`.
-    let hull: Vec<Coord> = Vec.with_capacity<Coord>(n + 1)
-    for i in 0..n {
+    let hull: Vec<Coord> = Vec.with_capacity<Coord>(n + 1u64)
+    let hlen: u64 = 0u64
+    for i in 0u64..n {
         let p = pts[i]
-        while hull.len() >= 2 {
-            let l = hull.len()
-            if orient2d(hull[l - 2], hull[l - 1], p) is .CounterClockwise { break }
+        while hlen >= 2u64 {
+            if orient2d_value(hull[hlen - 2u64], hull[hlen - 1u64], p) > 0.0 { break }
             let _ = hull.try_pop()
+            hlen -= 1u64
         }
         hull.push(p)
+        hlen += 1u64
     }
 
     // Upper hull appended directly (retaining `hull[lower_len - 1]` as the starting point of upper).
-    let lower_len = hull.len()
-    let idx = n - 1
-    while idx > 0 {
-        idx -= 1
+    let lower_len = hlen
+    let idx = n - 1u64
+    while idx > 0u64 {
+        idx -= 1u64
         let p = pts[idx]
-        while hull.len() > lower_len {
-            let l = hull.len()
-            if orient2d(hull[l - 2], hull[l - 1], p) is .CounterClockwise { break }
+        while hlen > lower_len {
+            if orient2d_value(hull[hlen - 2u64], hull[hlen - 1u64], p) > 0.0 { break }
             let _ = hull.try_pop()
+            hlen -= 1u64
         }
         hull.push(p)
+        hlen += 1u64
     }
 
     Polygon { exterior: LineString { coords: move hull }, interiors: [] }

@@ -3,7 +3,7 @@
 /// `caps: []`, zero `unsafe`, zero I/O, native and `wasm32-unknown-unknown` compatible.
 Package {
     name: "geo_rstar"
-    version: "0.2.0"
+    version: "0.2.1"
     src: "."
     caps: []
 }

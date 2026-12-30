@@ -5,6 +5,13 @@ All notable changes to `geo_rstar` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-30
+
+### Changed
+- **Point-in-polygon 4-wide Y-fast-skip (`topology.blood`):** Unrolled the ring ray-casting loop 4 edges at a time for non-straddling Y spans (NaN-safe, deferring `.x` loads and invoking `orient2d_value` directly), added a fast empty-interiors path in `point_in_polygon_pos`, and added `@overflow(wrap)` to `coord_pos_relative_to_ring`, `sort_coords_xy`, and `convex_hull_coords`.
+- **R\*-tree flat layout, STR partitioning & stack k-NN (`rtree.blood`):** Moved `is_leaf` onto `ParentNode.is_leaf_parent` (shrinking `ChildRef` from 48 B to 40 B and hoisting the branch out of child loops), added an `all_valid` non-NaN fast-path flag for branchless STR bulk-load quickselect/envelope accumulation, encoded full-subtree containment in a tagged `[u64; 32]` query stack with hoisted query scalars, added a zero-heap-alloc stack `knn_small_stack` path for `k <= 32` (with `@cold` parent-heap spill fallback), and applied `@overflow(wrap)` across R\*-tree hot loops.
+- **Simplification, area, geodesic & predicates (`simplify.blood`, `area.blood`, `geodesic.blood`, `predicates.blood`):** Added `@overflow(wrap)` to hot loops, skipped trivial 2-point spans in iterative RDP, marked overflow-safe RDP fallback `@cold`, hoisted ring slice access in `twice_signed_ring_area`, and precomputed radian scale constants in `haversine_distance_with_radius`.
+
 ## [0.2.0] - 2026-12-30
 
 ### Changed

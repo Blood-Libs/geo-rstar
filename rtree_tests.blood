@@ -240,3 +240,104 @@ test "rtree non-point geometries signed zero and nan resilience" {
     assert d_first == 0.0
     assert approx_rt(d_second, 162.0, 1.0e-12)
 }
+
+test "rtree v0.2.1 leaf parent flag all_valid knn stack and containment" {
+    // 1. Bulk-load a regular 12x10 grid (120 points, exact distance ties!)
+    let pts: Vec<Point> = Vec.with_capacity(120)
+    for gx in 0u64..12u64 {
+        for gy in 0u64..10u64 {
+            pts.push(Point.new(gx.to_f64(), gy.to_f64()))
+        }
+    }
+    let tree = RTree.bulk_load<Point>(pts.clone())
+    assert tree.size() == 120
+    assert tree.check_invariants()
+
+    // 2. Full-subtree containment + partial overlap vs brute force
+    let envs: Vec<Aabb> = [
+        Aabb.from_bounds(-1.0, -1.0, 20.0, 20.0),
+        Aabb.from_bounds(0.0, 0.0, 5.0, 9.0),
+        Aabb.from_bounds(2.5, 2.5, 8.5, 7.5),
+        Aabb.from_bounds(4.0, 4.0, 4.0, 4.0),
+        Aabb.from_bounds(100.0, 100.0, 110.0, 110.0),
+    ]
+    for env in envs {
+        let got_in = tree.locate_in_envelope(env)
+        let got_ix = tree.locate_in_envelope_intersecting(env)
+        let expect_in: u64 = 0
+        for p in pts {
+            if env.contains_point(p.coord()) { expect_in += 1 }
+        }
+        assert got_in.len() == expect_in
+        assert got_ix.len() == expect_in
+    }
+
+    // 3. k-NN across stack path (k=1, 8, 32) and heap path (k=33, 50) + exact distance ties
+    let q = Coord.new(5.5, 4.5)
+    let ks: [u64; 5] = [1u64, 8u64, 32u64, 33u64, 50u64]
+    for ki in 0u64..5u64 {
+        let k = ks[ki]
+        let got_k = tree.nearest_neighbors_k(q, k)
+        let got_d = tree.nearest_neighbors_k_with_distance_2(q, k)
+        let (got_s, visited) = tree.nearest_neighbors_k_stats(q, k)
+        assert got_k.len() == k
+        assert got_d.len() == k
+        assert got_s.len() == k
+        assert visited > 0
+        // Verify monotonically non-decreasing distances and match brute-force k-th distance
+        let prev_d = -1.0
+        for j in 0u64..k {
+            let (p_d, d2) = got_d[j]
+            let (p_s, ds) = got_s[j]
+            assert p_d == got_k[j]
+            assert p_s == got_k[j]
+            assert approx_rt(d2, ds, 1.0e-12)
+            assert d2 >= prev_d - 1.0e-12
+            prev_d = d2
+        }
+        let strictly_closer: u64 = 0
+        let le_kth: u64 = 0
+        for p in pts {
+            let dx = p.coord().x - q.x
+            let dy = p.coord().y - q.y
+            let d2 = dx * dx + dy * dy
+            if d2 < prev_d - 1.0e-12 { strictly_closer += 1 }
+            if d2 <= prev_d + 1.0e-12 { le_kth += 1 }
+        }
+        assert strictly_closer < k && le_kth >= k
+    }
+
+    // 4. Dynamic insert + split + remove-to-empty + re-insert preserves is_leaf_parent & all_valid
+    for extra in 0u64..40u64 {
+        tree.insert(Point.new(20.0 + extra.to_f64() * 0.25, extra.to_f64() * 0.5))
+    }
+    assert tree.size() == 160
+    assert tree.check_invariants()
+    let all_pts = tree.to_vec()
+    for p in all_pts {
+        assert tree.remove(p) == .Some(p)
+    }
+    assert tree.is_empty()
+    assert tree.check_invariants()
+    tree.insert(Point.new(3.0, 4.0))
+    assert tree.size() == 1
+    assert tree.nearest_neighbors_k(Coord.new(0.0, 0.0), 1) == [Point.new(3.0, 4.0)]
+
+    // 5. Bulk-load with NaN coordinate disables all_valid fast path safely
+    let nan_pts: Vec<Point> = [
+        Point.new(0.0, 0.0),
+        Point.new(std.f64.NAN, 2.0),
+        Point.new(5.0, 5.0),
+        Point.new(10.0, 10.0),
+        Point.new(2.0, std.f64.NAN),
+        Point.new(1.0, 1.0),
+    ]
+    let nan_tree = RTree.bulk_load<Point>(move nan_pts)
+    assert nan_tree.size() == 6
+    let near_valid = nan_tree.nearest_neighbors_k(Coord.new(0.2, 0.2), 2)
+    assert near_valid.len() == 2
+    assert near_valid[0] == Point.new(0.0, 0.0)
+    assert near_valid[1] == Point.new(1.0, 1.0)
+    let near_nan_q = nan_tree.nearest_neighbors_k(Coord.new(std.f64.NAN, 0.0), 2)
+    assert near_nan_q.len() == 2
+}

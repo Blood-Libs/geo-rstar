@@ -211,3 +211,79 @@ test "simplify douglas-peucker and visvalingam-whyatt upstream vectors" {
         Coord.new(301.0, 10.0),
     ])
 }
+
+test "topology v0.2.1 unrolled pip rings and rdp regressions" {
+    // 1. Test 4-wide unrolled Y-fast-skip across ring lengths 4..=25 (all mod-4 remainders)
+    let sides_list: [u64; 9] = [3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 12u64, 16u64, 24u64]
+    for si in 0u64..9u64 {
+        let sides = sides_list[si]
+        let ring: Vec<Coord> = Vec.with_capacity(sides + 1)
+        for k in 0u64..sides {
+            let ang = 2.0 * 3.141592653589793 * k.to_f64() / sides.to_f64()
+            ring.push(Coord.new(10.0 * std.f64.cos(ang), 10.0 * std.f64.sin(ang)))
+        }
+        ring.push(ring[0])
+        let poly = Polygon.from_exterior(LineString.new(ring.clone()))
+        // Center is strictly inside
+        assert point_in_polygon(Point.new(0.0, 0.0), poly)
+        assert point_in_polygon_pos(Point.new(0.0, 0.0), poly) == .Inside
+        // Strictly above, below, left, right are outside
+        assert !point_in_polygon(Point.new(0.0, 20.0), poly)
+        assert !point_in_polygon(Point.new(0.0, -20.0), poly)
+        assert !point_in_polygon(Point.new(20.0, 0.0), poly)
+        assert !point_in_polygon(Point.new(-20.0, 0.0), poly)
+        // Every vertex is on boundary (not strictly inside)
+        for k in 0u64..sides {
+            assert point_in_polygon_pos(Point.from_coord(ring[k]), poly) == .OnBoundary
+            assert !point_in_polygon(Point.from_coord(ring[k]), poly)
+        }
+        // NaN point must never classify as inside
+        assert !point_in_polygon(Point.new(std.f64.NAN, 0.0), poly)
+        assert !point_in_polygon(Point.new(0.0, std.f64.NAN), poly)
+    }
+
+    // 2. Concave L-shape with horizontal edges, collinear exterior points, and hole
+    let ext = LineString.new([
+        Coord.new(0.0, 0.0),
+        Coord.new(10.0, 0.0),
+        Coord.new(10.0, 4.0),
+        Coord.new(4.0, 4.0),
+        Coord.new(4.0, 10.0),
+        Coord.new(0.0, 10.0),
+        Coord.new(0.0, 0.0),
+    ])
+    let hole = LineString.new([
+        Coord.new(1.0, 1.0),
+        Coord.new(3.0, 1.0),
+        Coord.new(3.0, 3.0),
+        Coord.new(1.0, 3.0),
+        Coord.new(1.0, 1.0),
+    ])
+    let poly_hole = Polygon.new(ext, [hole])
+    assert point_in_polygon(Point.new(8.0, 2.0), poly_hole)
+    assert point_in_polygon(Point.new(2.0, 8.0), poly_hole)
+    assert !point_in_polygon(Point.new(2.0, 2.0), poly_hole)
+    assert point_in_polygon_pos(Point.new(2.0, 1.0), poly_hole) == .OnBoundary
+    assert point_in_polygon_pos(Point.new(7.0, 4.0), poly_hole) == .OnBoundary
+    assert !point_in_polygon(Point.new(15.0, 4.0), poly_hole)
+    assert !point_in_polygon(Point.new(8.0, 8.0), poly_hole)
+
+    // 3. RDP simplification across both n <= 64 bitmask path and n > 64 Vec<bool> path
+    let small_pts: Vec<Coord> = Vec.with_capacity(40)
+    for i in 0u64..40u64 {
+        let x = i.to_f64()
+        let y = if i == 10 || i == 25 { 5.0 } else { 0.01 * std.f64.sin(x) }
+        small_pts.push(Coord.new(x, y))
+    }
+    let small_idx = simplify_rdp_linestring_idx(LineString.new(move small_pts), 0.1)
+    assert small_idx == [0u64, 9u64, 10u64, 11u64, 24u64, 25u64, 26u64, 39u64]
+
+    let big_pts: Vec<Coord> = Vec.with_capacity(96)
+    for i in 0u64..96u64 {
+        let x = i.to_f64()
+        let y = if i == 40 { 8.0 } else { 0.0 }
+        big_pts.push(Coord.new(x, y))
+    }
+    let big_idx = simplify_rdp_linestring_idx(LineString.new(move big_pts), 0.5)
+    assert big_idx == [0u64, 39u64, 40u64, 41u64, 95u64]
+}

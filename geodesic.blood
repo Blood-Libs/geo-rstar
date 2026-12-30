@@ -66,16 +66,20 @@ pub struct GeodesicDirectResult {
     pub final_bearing: f64
 }
 
+priv const DEG_TO_RAD: f64 = std.f64.PI / 180.0
+priv const HALF_DEG_TO_RAD: f64 = 0.5 * (std.f64.PI / 180.0)
+priv const RAD_TO_DEG: f64 = 180.0 / std.f64.PI
+
 /// Converts degrees to radians.
 @inline
 pub fn deg_to_rad(deg: f64) -> f64 {
-    deg * (std.f64.PI / 180.0)
+    deg * DEG_TO_RAD
 }
 
 /// Converts radians to degrees.
 @inline
 pub fn rad_to_deg(rad: f64) -> f64 {
-    rad * (180.0 / std.f64.PI)
+    rad * RAD_TO_DEG
 }
 
 /// Normalizes a longitude in degrees into `(-180.0, 180.0]` (preserving `-180.0` only when exact).
@@ -109,15 +113,13 @@ priv fn delta_lon_deg(lon1: f64, lon2: f64) -> f64 {
 /// Spherical great-circle distance in meters using the Haversine formula with a custom `radius`.
 @inline
 pub fn haversine_distance_with_radius(origin: Point, dest: Point, radius: f64) -> f64 {
-    let phi1 = deg_to_rad(origin.y)
-    let phi2 = deg_to_rad(dest.y)
-    let dphi = deg_to_rad(dest.y - origin.y)
-    let dlam = deg_to_rad(delta_lon_deg(origin.x, dest.x))
-    let s_dphi = (0.5 * dphi).sin()
-    let s_dlam = (0.5 * dlam).sin()
+    let phi1 = origin.y * DEG_TO_RAD
+    let phi2 = dest.y * DEG_TO_RAD
+    let s_dphi = ((dest.y - origin.y) * HALF_DEG_TO_RAD).sin()
+    let s_dlam = (delta_lon_deg(origin.x, dest.x) * HALF_DEG_TO_RAD).sin()
     let a = s_dphi * s_dphi + phi1.cos() * phi2.cos() * s_dlam * s_dlam
     let a_clamped = a.min(1.0).max(0.0)
-    2.0 * radius * a_clamped.sqrt().asin()
+    (2.0 * radius) * a_clamped.sqrt().asin()
 }
 
 /// Spherical great-circle distance in meters using the IUGG/GRS80 mean Earth radius (`6_371_008.8 m`).
