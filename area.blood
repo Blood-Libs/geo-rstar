@@ -8,17 +8,25 @@ namespace geo_rstar
 
 /// Twice the signed planar area of a closed ring, shifted by `coords[0]` for numerical stability.
 /// Counter-clockwise rings have positive area; clockwise rings have negative area.
+@inline
 pub fn twice_signed_ring_area(ring: LineString) -> f64 {
     let n = ring.coords.len()
     if n < 3 { return 0.0 }
-    if ring.coords[0] != ring.coords[n - 1] { return 0.0 }
-    let shift = ring.coords[0]
-    let prev = ring.coords[1].sub(shift)
+    let c0 = ring.coords[0]
+    if c0 != ring.coords[n - 1] { return 0.0 }
+    let sx = c0.x
+    let sy = c0.y
+    let c1 = ring.coords[1]
+    let px = c1.x - sx
+    let py = c1.y - sy
     let sum = 0.0
     for i in 2..n {
-        let cur = ring.coords[i].sub(shift)
-        sum += prev.x * cur.y - prev.y * cur.x
-        prev = cur
+        let cur = ring.coords[i]
+        let cx = cur.x - sx
+        let cy = cur.y - sy
+        sum += px * cy - py * cx
+        px = cx
+        py = cy
     }
     sum
 }

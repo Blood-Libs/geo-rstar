@@ -63,35 +63,68 @@ pub fn lines_properly_cross(a: Line, b: Line) -> bool {
 }
 
 /// Computes exact `CoordPos` (`Inside`, `OnBoundary`, or `Outside`) of `coord` relative to a
-/// closed `LineString` ring using the winding number algorithm with robust `orient2d` and
-/// exact boundary detection.
+/// closed `LineString` ring using the winding number algorithm with exact boundary detection,
+/// single-load Y-straddle fast skip, X-side rejection, and Shewchuk `orient2d` only for straddling edges.
 pub fn coord_pos_relative_to_ring(coord: Coord, ring: LineString) -> CoordPos {
     let n = ring.coords.len()
     if n == 0 { return .Outside }
+    let c0 = ring.coords[0]
     if n == 1 {
-        return if coord == ring.coords[0] { .OnBoundary } else { .Outside }
+        return if coord == c0 { .OnBoundary } else { .Outside }
     }
+    let cx = coord.x
+    let cy = coord.y
+    let sx = c0.x
+    let sy = c0.y
+    let s_le = sy <= cy
     let winding: i64 = 0
-    for i in 0..(n - 1) {
-        let s = ring.coords[i]
-        let e = ring.coords[i + 1]
-        if s.y <= coord.y {
-            if e.y >= coord.y {
-                let o = orient2d(s, e, coord)
-                if o is .CounterClockwise && e.y != coord.y {
+    for i in 1..n {
+        let e = ring.coords[i]
+        let ey = e.y
+        let e_le = ey <= cy
+        if s_le != e_le {
+            let ex = e.x
+            if s_le {
+                // Upward crossing: sy <= cy < ey
+                if sx > cx && ex > cx {
                     winding += 1
-                } else if o is .Collinear && value_in_between(coord.x, s.x, e.x) {
-                    return .OnBoundary
+                } else if !(sx < cx && ex < cx) {
+                    let o = orient2d(Coord { x: sx, y: sy }, e, coord)
+                    if o is .CounterClockwise {
+                        winding += 1
+                    } else if o is .Collinear && value_in_between(cx, sx, ex) {
+                        return .OnBoundary
+                    }
+                }
+            } else {
+                // Downward crossing: sy > cy >= ey
+                if sx > cx && ex > cx {
+                    winding -= 1
+                } else if !(sx < cx && ex < cx) {
+                    let o = orient2d(Coord { x: sx, y: sy }, e, coord)
+                    if o is .Clockwise {
+                        winding -= 1
+                    } else if o is .Collinear && value_in_between(cx, sx, ex) {
+                        return .OnBoundary
+                    }
                 }
             }
-        } else if e.y <= coord.y {
-            let o = orient2d(s, e, coord)
-            if o is .Clockwise {
-                winding -= 1
-            } else if o is .Collinear && value_in_between(coord.x, s.x, e.x) {
+            sx = ex
+        } else if s_le && ey == cy {
+            let ex = e.x
+            if sy == cy {
+                if value_in_between(cx, sx, ex) {
+                    return .OnBoundary
+                }
+            } else if cx == ex {
                 return .OnBoundary
             }
+            sx = ex
+        } else {
+            sx = e.x
         }
+        sy = ey
+        s_le = e_le
     }
     if winding == 0 { .Outside } else { .Inside }
 }
@@ -103,14 +136,6 @@ pub fn coord_pos_relative_to_ring(coord: Coord, ring: LineString) -> CoordPos {
 pub fn point_in_polygon_pos(p: Point, poly: Polygon) -> CoordPos {
     if poly.is_empty() { return .Outside }
     let c = p.coord()
-    match poly.bounding_rect() {
-        .Some(r) => {
-            if c.x < r.min.x || c.x > r.max.x || c.y < r.min.y || c.y > r.max.y {
-                return .Outside
-            }
-        },
-        .None => return .Outside,
-    }
     match coord_pos_relative_to_ring(c, poly.exterior) {
         .Outside => .Outside,
         .OnBoundary => .OnBoundary,
@@ -547,6 +572,106 @@ pub fn contains(container: Geometry, target: Geometry) -> bool {
 // Convex Hull (Andrew's Monotone Chain with exact Shewchuk orient2d)
 // -----------------------------------------------------------------------------
 
+/// Fast in-place lexicographical `(x, y)` sort for finite `Coord`s (insertion sort for small ranges,
+/// iterative median-of-3 quicksort for larger ranges).
+@inline
+priv fn coord_xy_lt(a: Coord, b: Coord) -> bool {
+    a.x < b.x || (a.x == b.x && a.y < b.y)
+}
+
+priv fn sort_coords_xy(mut pts: Vec<Coord>) {
+    let n = pts.len()
+    if n <= 1 { return }
+    if n <= 24 {
+        for i in 1..n {
+            let key = pts[i]
+            let j = i
+            while j > 0 && coord_xy_lt(key, pts[j - 1]) {
+                pts[j] = pts[j - 1]
+                j -= 1
+            }
+            pts[j] = key
+        }
+        return
+    }
+    let lo_st: [u64; 64] = [0u64; 64]
+    let hi_st: [u64; 64] = [0u64; 64]
+    let sp: u64 = 1
+    lo_st[0] = 0
+    hi_st[0] = n
+    while sp > 0 {
+        sp -= 1
+        let lo = lo_st[sp]
+        let hi = hi_st[sp]
+        while hi - lo > 16 {
+            let mid = lo + ((hi - lo) >> 1u64)
+            let last = hi - 1
+            if coord_xy_lt(pts[mid], pts[lo]) {
+                let tmp = pts[lo]
+                pts[lo] = pts[mid]
+                pts[mid] = tmp
+            }
+            if coord_xy_lt(pts[last], pts[mid]) {
+                let tmp = pts[mid]
+                pts[mid] = pts[last]
+                pts[last] = tmp
+                if coord_xy_lt(pts[mid], pts[lo]) {
+                    let tmp2 = pts[lo]
+                    pts[lo] = pts[mid]
+                    pts[mid] = tmp2
+                }
+            }
+            let pivot = pts[mid]
+            // 3-way Dutch National Flag partition
+            let lt = lo
+            let i = lo
+            let gt = hi
+            while i < gt {
+                let cur = pts[i]
+                if coord_xy_lt(cur, pivot) {
+                    pts[i] = pts[lt]
+                    pts[lt] = cur
+                    lt += 1
+                    i += 1
+                } else if coord_xy_lt(pivot, cur) {
+                    gt -= 1
+                    pts[i] = pts[gt]
+                    pts[gt] = cur
+                } else {
+                    i += 1
+                }
+            }
+            let left_len = lt - lo
+            let right_len = hi - gt
+            if left_len < right_len {
+                if right_len > 1 && sp < 64 {
+                    lo_st[sp] = gt
+                    hi_st[sp] = hi
+                    sp += 1
+                }
+                hi = lt
+            } else {
+                if left_len > 1 && sp < 64 {
+                    lo_st[sp] = lo
+                    hi_st[sp] = lt
+                    sp += 1
+                }
+                lo = gt
+            }
+        }
+        // Insertion sort small tail `[lo..hi)`
+        for i in (lo + 1)..hi {
+            let key = pts[i]
+            let j = i
+            while j > lo && coord_xy_lt(key, pts[j - 1]) {
+                pts[j] = pts[j - 1]
+                j -= 1
+            }
+            pts[j] = key
+        }
+    }
+}
+
 /// Computes the 2D convex hull of a slice of coordinates using Andrew's monotone chain algorithm.
 /// Returns a closed counter-clockwise `Polygon` (or empty `Polygon` if input is empty).
 pub fn convex_hull_coords(coords: [Coord]) -> Polygon {
@@ -557,67 +682,56 @@ pub fn convex_hull_coords(coords: [Coord]) -> Polygon {
     }
     if pts.is_empty() { return Polygon.empty() }
 
-    pts.sort_unstable_by { (a: Coord, b: Coord) -> Ordering =>
-        match Ord.cmp(a.x, b.x) {
-            Ordering.Equal => Ord.cmp(a.y, b.y),
-            other => other,
-        }
-    }
+    sort_coords_xy(mut pts)
 
-    // Deduplicate identical consecutive points.
-    let uniq: Vec<Coord> = Vec.with_capacity<Coord>(pts.len())
-    uniq.push(pts[0])
+    // Deduplicate identical consecutive points in-place.
+    let w: u64 = 1
     for i in 1..pts.len() {
-        if pts[i] != pts[i - 1] {
-            uniq.push(pts[i])
+        if pts[i] != pts[w - 1] {
+            pts[w] = pts[i]
+            w += 1
         }
     }
+    pts.truncate(w)
 
-    let n = uniq.len()
+    let n = pts.len()
     if n == 1 {
-        return Polygon.from_exterior(LineString.new([uniq[0], uniq[0], uniq[0], uniq[0]]))
+        let p0 = pts[0]
+        return Polygon { exterior: LineString { coords: [p0, p0, p0, p0] }, interiors: [] }
     }
     if n == 2 {
-        return Polygon.from_exterior(LineString.new([uniq[0], uniq[1], uniq[0]]))
+        let p0 = pts[0]
+        let p1 = pts[1]
+        return Polygon { exterior: LineString { coords: [p0, p1, p0] }, interiors: [] }
     }
 
-    // Lower hull
-    let lower: Vec<Coord> = Vec.with_capacity<Coord>(n)
+    // Build lower and upper hull into a single `Vec<Coord>`.
+    let hull: Vec<Coord> = Vec.with_capacity<Coord>(n + 1)
     for i in 0..n {
-        let p = uniq[i]
-        while lower.len() >= 2 {
-            let l = lower.len()
-            let o = orient2d(lower[l - 2], lower[l - 1], p)
-            if o is .CounterClockwise { break }
-            let _ = lower.try_pop()
+        let p = pts[i]
+        while hull.len() >= 2 {
+            let l = hull.len()
+            if orient2d(hull[l - 2], hull[l - 1], p) is .CounterClockwise { break }
+            let _ = hull.try_pop()
         }
-        lower.push(p)
+        hull.push(p)
     }
 
-    // Upper hull
-    let upper: Vec<Coord> = Vec.with_capacity<Coord>(n)
-    let idx = n
+    // Upper hull appended directly (retaining `hull[lower_len - 1]` as the starting point of upper).
+    let lower_len = hull.len()
+    let idx = n - 1
     while idx > 0 {
         idx -= 1
-        let p = uniq[idx]
-        while upper.len() >= 2 {
-            let l = upper.len()
-            let o = orient2d(upper[l - 2], upper[l - 1], p)
-            if o is .CounterClockwise { break }
-            let _ = upper.try_pop()
+        let p = pts[idx]
+        while hull.len() > lower_len {
+            let l = hull.len()
+            if orient2d(hull[l - 2], hull[l - 1], p) is .CounterClockwise { break }
+            let _ = hull.try_pop()
         }
-        upper.push(p)
+        hull.push(p)
     }
 
-    // Concatenate lower (minus last) and upper (keeps closing vertex == lower[0]).
-    let hull: Vec<Coord> = Vec.with_capacity<Coord>(lower.len() + upper.len())
-    for i in 0..(lower.len() - 1) {
-        hull.push(lower[i])
-    }
-    for i in 0..upper.len() {
-        hull.push(upper[i])
-    }
-    Polygon.from_exterior(LineString.new(move hull))
+    Polygon { exterior: LineString { coords: move hull }, interiors: [] }
 }
 
 /// Collects all coordinates of any `Geometry` into `out`.

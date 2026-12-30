@@ -32,14 +32,9 @@ pub fn euclidean_distance_point(a: Point, b: Point) -> f64 {
     euclidean_distance_coord(a.coord(), b.coord())
 }
 
-/// Overflow-safe closest coordinate on line segment `line` to query coordinate `p`.
-/// Measures projection from the nearer endpoint to eliminate cancellation on long segments.
-pub fn closest_coord_on_line(line: Line, p: Coord) -> Coord {
-    let a = line.start
-    let b = line.end
-    if a == b {
-        return a
-    }
+/// Overflow-safe slow path for `closest_coord_on_line` when coordinates or lengths approach IEEE-754 limits.
+@cold
+priv fn closest_coord_on_line_overflow_safe(a: Coord, b: Coord, p: Coord) -> Coord {
     let da = euclidean_distance_coord(p, a)
     let db = euclidean_distance_coord(p, b)
     let (orig, dest) = if db < da { (b, a) } else { (a, b) }
@@ -67,8 +62,6 @@ pub fn closest_coord_on_line(line: Line, p: Coord) -> Coord {
         py = 0.5 * p.y - 0.5 * orig.y
         scale_p = 0.5
     }
-    // `proj` is along unit vector `(ux, uy)`, scaled by `scale_p`.
-    // Actual parameter `t = (proj / scale_p) / (seg_len / scale_dir) = (proj / seg_len) * (scale_dir / scale_p)`.
     let proj = px * ux + py * uy
     let t = (proj / seg_len) * (scale_dir / scale_p)
     if t <= 0.0 {
@@ -84,14 +77,98 @@ pub fn closest_coord_on_line(line: Line, p: Coord) -> Coord {
     }
 }
 
+/// Overflow-safe closest coordinate on line segment `line` to query coordinate `p`.
+/// Uses a fast non-`hypot` projection when squared magnitudes are safely inside normal IEEE-754 range,
+/// falling back to scaled `hypot` projection near overflow/underflow limits.
+@inline
+pub fn closest_coord_on_line(line: Line, p: Coord) -> Coord {
+    let a = line.start
+    let b = line.end
+    if a == b {
+        return a
+    }
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len_sq = dx * dx + dy * dy
+    if len_sq > 1.0e-200 && len_sq < 1.0e200 {
+        let px = p.x - a.x
+        let py = p.y - a.y
+        let p_sq = px * px + py * py
+        if p_sq < 1.0e200 {
+            let dot = px * dx + py * dy
+            if dot <= 0.0 {
+                return a
+            }
+            if dot >= len_sq {
+                return b
+            }
+            let t = dot / len_sq
+            let s = 1.0 - t
+            return Coord {
+                x: a.x * s + b.x * t,
+                y: a.y * s + b.y * t,
+            }
+        }
+    }
+    closest_coord_on_line_overflow_safe(a, b, p)
+}
+
 /// Squared Euclidean distance from `p` to line segment `line`.
+@inline
 pub fn point_to_line_distance_sq(p: Coord, line: Line) -> f64 {
+    let a = line.start
+    let b = line.end
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len_sq = dx * dx + dy * dy
+    if len_sq > 1.0e-200 && len_sq < 1.0e200 {
+        let px = p.x - a.x
+        let py = p.y - a.y
+        let p_sq = px * px + py * py
+        if p_sq < 1.0e200 {
+            let dot = px * dx + py * dy
+            if dot <= 0.0 {
+                return p_sq
+            }
+            if dot >= len_sq {
+                let qx = p.x - b.x
+                let qy = p.y - b.y
+                return qx * qx + qy * qy
+            }
+            let cross = px * dy - py * dx
+            return (cross * cross) / len_sq
+        }
+    }
     let c = closest_coord_on_line(line, p)
     euclidean_distance_sq_coord(p, c)
 }
 
 /// Euclidean distance from `p` to line segment `line`.
+@inline
 pub fn point_to_line_distance(p: Coord, line: Line) -> f64 {
+    let a = line.start
+    let b = line.end
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len_sq = dx * dx + dy * dy
+    if len_sq > 1.0e-200 && len_sq < 1.0e200 {
+        let px = p.x - a.x
+        let py = p.y - a.y
+        let p_sq = px * px + py * py
+        if p_sq < 1.0e200 {
+            let dot = px * dx + py * dy
+            if dot <= 0.0 {
+                return p_sq.sqrt()
+            }
+            if dot >= len_sq {
+                let qx = p.x - b.x
+                let qy = p.y - b.y
+                return (qx * qx + qy * qy).sqrt()
+            }
+            let cross = px * dy - py * dx
+            return ((cross * cross) / len_sq).sqrt()
+        }
+    }
     let c = closest_coord_on_line(line, p)
     euclidean_distance_coord(p, c)
 }

@@ -94,8 +94,12 @@ pub fn normalize_bearing(deg: f64) -> f64 {
 /// Normalizes a longitude difference in degrees into `[-180.0, 180.0]`.
 @inline
 priv fn delta_lon_deg(lon1: f64, lon2: f64) -> f64 {
-    let d = (lon2 - lon1 + 180.0).rem_euclid(360.0) - 180.0
-    if d == -180.0 && (lon2 - lon1) > 0.0 { 180.0 } else { d }
+    let raw = lon2 - lon1
+    if raw > -180.0 && raw <= 180.0 {
+        return raw
+    }
+    let d = (raw + 180.0).rem_euclid(360.0) - 180.0
+    if d == -180.0 && raw > 0.0 { 180.0 } else { d }
 }
 
 // -----------------------------------------------------------------------------
@@ -103,6 +107,7 @@ priv fn delta_lon_deg(lon1: f64, lon2: f64) -> f64 {
 // -----------------------------------------------------------------------------
 
 /// Spherical great-circle distance in meters using the Haversine formula with a custom `radius`.
+@inline
 pub fn haversine_distance_with_radius(origin: Point, dest: Point, radius: f64) -> f64 {
     let phi1 = deg_to_rad(origin.y)
     let phi2 = deg_to_rad(dest.y)

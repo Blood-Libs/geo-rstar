@@ -277,25 +277,25 @@ pub struct Aabb {
 /// Helper: total-order less-or-equal consistent with `std.Ord` for `f64` (`-0.0 == 0.0`, NaN last).
 @inline
 pub fn f64_ord_le(a: f64, b: f64) -> bool {
-    !(Ord.cmp(a, b) is Ordering.Greater)
+    a <= b || b != b
 }
 
 /// Helper: total-order less-than consistent with `std.Ord` for `f64`.
 @inline
 pub fn f64_ord_lt(a: f64, b: f64) -> bool {
-    Ord.cmp(a, b) is Ordering.Less
+    a < b || (b != b && a == a)
 }
 
 /// Helper: total-order minimum consistent with `std.Ord` for `f64` (keeps numbers over NaN).
 @inline
 pub fn f64_ord_min(a: f64, b: f64) -> f64 {
-    if Ord.cmp(a, b) is Ordering.Greater { b } else { a }
+    if b < a || a != a { b } else { a }
 }
 
 /// Helper: total-order maximum consistent with `std.Ord` for `f64` (`NaN` sorts greatest, matching `rstar`).
 @inline
 pub fn f64_ord_max(a: f64, b: f64) -> f64 {
-    if Ord.cmp(a, b) is Ordering.Less { b } else { a }
+    if a < b || b != b { b } else { a }
 }
 
 /// Returns an empty `Aabb` (identity element under `Aabb.merge`).

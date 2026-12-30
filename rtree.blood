@@ -1,14 +1,17 @@
 /// 2D R*-tree spatial index (`RTree<T>`) inspired by `georust/rstar` and Beckmann et al. (1990).
 ///
 /// Features:
-/// - Arena-backed node storage (zero lifetimes, compact `Copy` indices, zero leaf clones during traversal).
+/// - Contiguous flat arena storage (`parents` + `child_pool`, zero per-node heap allocations,
+///   `Copy` parent descriptors, zero leaf clones during traversal).
 /// - Dynamic R*-tree insertion with overlap-minimizing subtree choice, forced reinsertion, and
 ///   Beckmann et al. margin/overlap/area split.
-/// - Sort-Tile-Recursive (STR) bottom-up bulk loading guaranteeing balanced equal-depth leaves.
+/// - In-place Sort-Tile-Recursive (STR) bottom-up bulk loading via 3-way quickselect partitioning
+///   guaranteeing balanced equal-depth leaves with zero temporary slice allocations.
 /// - Removal with empty-node pruning, envelope tightening, and root collapse.
-/// - Envelope queries (`locate_in_envelope`, `locate_in_envelope_intersecting`), radius queries
-///   (`locate_within_distance`), exact point queries (`locate_at_point`), and optimal best-first
-///   k-Nearest Neighbors (`nearest_neighbor`, `nearest_neighbors_k`) using `std.BinaryHeap`.
+/// - Iterative envelope queries (`locate_in_envelope`, `locate_in_envelope_intersecting`), radius
+///   queries (`locate_within_distance`), exact point queries (`locate_at_point`), and optimal
+///   best-first k-Nearest Neighbors (`nearest_neighbor`, `nearest_neighbors_k`) using a compact
+///   16-byte `Copy` binary min-heap with k-distance cutoff pruning.
 namespace geo_rstar
 
 // -----------------------------------------------------------------------------
@@ -99,6 +102,7 @@ pub struct GeomWithData<G, D> {
 }
 
 /// Constructs a `GeomWithData` pairing `geom` with `data`.
+@inline
 pub fn GeomWithData.new<G, D>(move geom: G, move data: D) -> GeomWithData<G, D> {
     GeomWithData { geom, data }
 }
@@ -167,9 +171,12 @@ priv struct ChildRef {
     priv env: Aabb
 }
 
+@derive(Copy, Eq, Show)
 priv struct ParentNode {
     priv env: Aabb
-    priv children: Vec<ChildRef>
+    priv child_start: u64
+    priv child_len: u64
+    priv child_cap: u64
     priv alive: bool
 }
 
@@ -185,11 +192,13 @@ priv struct PendingInsert {
     priv target_level: u64
 }
 
-@derive(Copy, Eq, Ord, Show)
-priv struct KnnQueueItem {
+/// Compact 16-byte `Copy` heap entry for best-first k-NN search.
+/// Bit 0 of `tagged_id` encodes `is_leaf` (`1` = leaf, `0` = internal parent node);
+/// upper bits `tagged_id >> 1` encode the arena index.
+@derive(Copy)
+priv struct KnnHeapEntry {
     priv dist_2: f64
-    priv is_leaf: bool
-    priv id: u64
+    priv tagged_id: u64
 }
 
 /// A 2D R*-tree spatial index storing items of type `T`.
@@ -197,11 +206,57 @@ pub struct RTree<T> {
     priv params: RTreeParams
     priv parents: Vec<ParentNode>
     priv free_parents: Vec<u64>
+    priv child_pool: Vec<ChildRef>
     priv leaves: Vec<Option<T>>
     priv free_leaves: Vec<u64>
     priv root: u64
     priv height: u64
     priv count: u64
+    priv has_empty_leaf: bool
+}
+
+// -----------------------------------------------------------------------------
+// Fast Non-Empty Aabb Helpers (Used When `!tree.has_empty_leaf`)
+// -----------------------------------------------------------------------------
+
+@inline
+priv fn aabb_intersects_fast(a: Aabb, b: Aabb) -> bool {
+    f64_ord_le(a.min_x, b.max_x)
+        && f64_ord_le(b.min_x, a.max_x)
+        && f64_ord_le(a.min_y, b.max_y)
+        && f64_ord_le(b.min_y, a.max_y)
+}
+
+@inline
+priv fn aabb_contains_fast(outer: Aabb, inner: Aabb) -> bool {
+    f64_ord_le(outer.min_x, inner.min_x)
+        && f64_ord_le(inner.max_x, outer.max_x)
+        && f64_ord_le(outer.min_y, inner.min_y)
+        && f64_ord_le(inner.max_y, outer.max_y)
+}
+
+@inline
+priv fn aabb_distance_2_fast(a: Aabb, qx: f64, qy: f64) -> f64 {
+    let dx = if qx < a.min_x {
+        a.min_x - qx
+    } else if qx > a.max_x {
+        qx - a.max_x
+    } else {
+        0.0
+    }
+    let dy = if qy < a.min_y {
+        a.min_y - qy
+    } else if qy > a.max_y {
+        qy - a.max_y
+    } else {
+        0.0
+    }
+    dx * dx + dy * dy
+}
+
+@inline
+priv fn dummy_child_ref() -> ChildRef {
+    ChildRef { is_leaf: false, id: 0, env: Aabb.empty() }
 }
 
 // -----------------------------------------------------------------------------
@@ -216,20 +271,26 @@ pub fn RTree.new<T>() -> RTree<T> {
 /// Creates an empty `RTree` with custom parameters.
 pub fn RTree.new_with_params<T>(params: RTreeParams) -> RTree<T> {
     let p = RTreeParams.new(params.min_size, params.max_size, params.reinsertion_count)
+    let cap = p.max_size + 1
+    let pool: Vec<ChildRef> = Vec.filled<ChildRef>(cap, dummy_child_ref())
     let root_node = ParentNode {
         env: Aabb.empty(),
-        children: Vec.with_capacity<ChildRef>(p.max_size + 1),
+        child_start: 0,
+        child_len: 0,
+        child_cap: cap,
         alive: true,
     }
     RTree {
         params: p,
-        parents: [move root_node],
+        parents: [root_node],
         free_parents: [],
+        child_pool: move pool,
         leaves: [],
         free_leaves: [],
         root: 0,
         height: 0,
         count: 0,
+        has_empty_leaf: false,
     }
 }
 
@@ -266,39 +327,95 @@ pub fn RTree.root_envelope<T>(tree: RTree<T>) -> Aabb {
 /// Returns all items currently in the tree as a `Vec<T>`.
 pub fn RTree.to_vec<T: std.Clone>(tree: RTree<T>) -> Vec<T> {
     let out: Vec<T> = Vec.with_capacity<T>(tree.count)
-    collect_subtree_items<T>(tree, tree.root, mut out)
+    if tree.count == 0 { return out }
+    collect_subtree_iter<T>(tree, tree.root, mut out)
     out
 }
 
-priv fn collect_subtree_items<T: std.Clone>(tree: RTree<T>, node_id: u64, mut out: Vec<T>) {
-    let n = tree.parents[node_id].children.len()
-    for i in 0..n {
-        let child = tree.parents[node_id].children[i]
-        if child.is_leaf {
-            if tree.leaves[child.id] is .Some(v) {
-                out.push(v.clone())
-            }
+priv fn collect_subtree_iter<T: std.Clone>(tree: RTree<T>, start_node: u64, mut out: Vec<T>) {
+    let st: [u64; 64] = [0u64; 64]
+    let sp: u64 = 1
+    st[0] = start_node
+    let ov: Vec<u64> = []
+    while sp > 0 || !ov.is_empty() {
+        let node_id: u64 = if !ov.is_empty() {
+            ov.try_pop() ?? 0
         } else {
-            collect_subtree_items<T>(tree, child.id, mut out)
+            sp -= 1
+            st[sp]
+        }
+        let node = tree.parents[node_id]
+        let start = node.child_start
+        let end = start + node.child_len
+        for idx in start..end {
+            let child = tree.child_pool[idx]
+            if child.is_leaf {
+                if tree.leaves[child.id] is .Some(v) {
+                    out.push(v.clone())
+                }
+            } else if sp < 64 && ov.is_empty() {
+                st[sp] = child.id
+                sp += 1
+            } else {
+                ov.push(child.id)
+            }
         }
     }
 }
 
 // -----------------------------------------------------------------------------
-// Arena Allocation Helpers
+// Flat Arena Allocation Helpers
 // -----------------------------------------------------------------------------
 
-priv fn alloc_parent<T>(mut tree: RTree<T>, env: Aabb, move children: Vec<ChildRef>) -> u64 {
+priv fn alloc_pool_slot<T>(mut tree: RTree<T>, cap: u64) -> u64 {
+    let start = tree.child_pool.len()
+    let d = dummy_child_ref()
+    for _: u64 in 0..cap {
+        tree.child_pool.push(d)
+    }
+    start
+}
+
+priv fn alloc_parent_from_slice<T>(
+    mut tree: RTree<T>,
+    env: Aabb,
+    src: [ChildRef],
+    min_cap: u64,
+) -> u64 {
+    let need = src.len
+    let cap = if need > min_cap { need } else { min_cap }
     match tree.free_parents.try_pop() {
         .Some(id) => {
+            let cur_cap = tree.parents[id].child_cap
+            let start = if cur_cap >= need {
+                tree.parents[id].child_start
+            } else {
+                let s = alloc_pool_slot<T>(mut tree, cap)
+                tree.parents[id].child_start = s
+                tree.parents[id].child_cap = cap
+                s
+            }
+            for i in 0..need {
+                tree.child_pool[start + i] = src[i]
+            }
             tree.parents[id].env = env
-            tree.parents[id].children = move children
+            tree.parents[id].child_len = need
             tree.parents[id].alive = true
             id
         },
         .None => {
+            let start = alloc_pool_slot<T>(mut tree, cap)
+            for i in 0..need {
+                tree.child_pool[start + i] = src[i]
+            }
             let id = tree.parents.len()
-            tree.parents.push(ParentNode { env, children, alive: true })
+            tree.parents.push(ParentNode {
+                env,
+                child_start: start,
+                child_len: need,
+                child_cap: cap,
+                alive: true,
+            })
             id
         },
     }
@@ -306,9 +423,58 @@ priv fn alloc_parent<T>(mut tree: RTree<T>, env: Aabb, move children: Vec<ChildR
 
 priv fn free_parent<T>(mut tree: RTree<T>, id: u64) {
     tree.parents[id].env = Aabb.empty()
-    tree.parents[id].children.clear()
+    tree.parents[id].child_len = 0
     tree.parents[id].alive = false
     tree.free_parents.push(id)
+}
+
+priv fn parent_push_child<T>(mut tree: RTree<T>, node_id: u64, child: ChildRef) {
+    let p = tree.parents[node_id]
+    if p.child_len < p.child_cap {
+        tree.child_pool[p.child_start + p.child_len] = child
+        tree.parents[node_id].child_len = p.child_len + 1
+        return
+    }
+    let min_cap = tree.params.max_size + 1
+    let grown = p.child_cap * 2
+    let new_cap = if grown > min_cap { grown } else { min_cap }
+    let new_start = alloc_pool_slot<T>(mut tree, new_cap)
+    for i in 0..p.child_len {
+        tree.child_pool[new_start + i] = tree.child_pool[p.child_start + i]
+    }
+    tree.child_pool[new_start + p.child_len] = child
+    tree.parents[node_id].child_start = new_start
+    tree.parents[node_id].child_len = p.child_len + 1
+    tree.parents[node_id].child_cap = new_cap
+}
+
+priv fn parent_set_children<T>(mut tree: RTree<T>, node_id: u64, src: [ChildRef], env: Aabb) {
+    let need = src.len
+    let p = tree.parents[node_id]
+    let start = if need <= p.child_cap {
+        p.child_start
+    } else {
+        let min_cap = tree.params.max_size + 1
+        let new_cap = if need > min_cap { need } else { min_cap }
+        let s = alloc_pool_slot<T>(mut tree, new_cap)
+        tree.parents[node_id].child_start = s
+        tree.parents[node_id].child_cap = new_cap
+        s
+    }
+    for i in 0..need {
+        tree.child_pool[start + i] = src[i]
+    }
+    tree.parents[node_id].child_len = need
+    tree.parents[node_id].env = env
+}
+
+priv fn parent_swap_remove_child<T>(mut tree: RTree<T>, node_id: u64, rel_idx: u64) {
+    let p = tree.parents[node_id]
+    let last = p.child_len - 1
+    if rel_idx != last {
+        tree.child_pool[p.child_start + rel_idx] = tree.child_pool[p.child_start + last]
+    }
+    tree.parents[node_id].child_len = last
 }
 
 priv fn alloc_leaf<T>(mut tree: RTree<T>, move item: T) -> u64 {
@@ -331,6 +497,282 @@ priv fn compute_children_env(children: [ChildRef]) -> Aabb {
         acc.merge(c.env)
     }
     acc
+}
+
+priv fn parent_compute_env<T>(tree: RTree<T>, node_id: u64) -> Aabb {
+    let p = tree.parents[node_id]
+    let acc = Aabb.empty()
+    let end = p.child_start + p.child_len
+    for idx in p.child_start..end {
+        acc.merge(tree.child_pool[idx].env)
+    }
+    acc
+}
+
+// -----------------------------------------------------------------------------
+// In-Place STR Partitioning (3-Way Quickselect + Insertion Sort)
+// -----------------------------------------------------------------------------
+
+@inline
+priv fn child_x_lt(a: ChildRef, b: ChildRef) -> bool {
+    let ax = 0.5 * a.env.min_x + 0.5 * a.env.max_x
+    let bx = 0.5 * b.env.min_x + 0.5 * b.env.max_x
+    if ax < bx {
+        true
+    } else if bx < ax {
+        false
+    } else if ax == bx {
+        f64_ord_lt(a.env.min_x, b.env.min_x)
+    } else {
+        f64_ord_lt(ax, bx)
+    }
+}
+
+@inline
+priv fn child_y_lt(a: ChildRef, b: ChildRef) -> bool {
+    let ay = 0.5 * a.env.min_y + 0.5 * a.env.max_y
+    let by = 0.5 * b.env.min_y + 0.5 * b.env.max_y
+    if ay < by {
+        true
+    } else if by < ay {
+        false
+    } else if ay == by {
+        f64_ord_lt(a.env.min_y, b.env.min_y)
+    } else {
+        f64_ord_lt(ay, by)
+    }
+}
+
+/// In-place 3-way quickselect on `entries[lo..hi)` by X center so that `entries[k]` holds the
+/// k-th element and all elements in `[lo..k)` are `<= entries[k] <=` elements in `(k..hi)`.
+priv fn nth_element_x(mut entries: Vec<ChildRef>, lo_in: u64, k: u64, hi_in: u64) {
+    let lo = lo_in
+    let hi = hi_in
+    while hi - lo > 16 {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let last = hi - 1
+        if child_x_lt(entries[mid], entries[lo]) {
+            let tmp = entries[lo]
+            entries[lo] = entries[mid]
+            entries[mid] = tmp
+        }
+        if child_x_lt(entries[last], entries[mid]) {
+            let tmp = entries[mid]
+            entries[mid] = entries[last]
+            entries[last] = tmp
+            if child_x_lt(entries[mid], entries[lo]) {
+                let tmp2 = entries[lo]
+                entries[lo] = entries[mid]
+                entries[mid] = tmp2
+            }
+        }
+        let pivot = entries[mid]
+        let lt = lo
+        let i = lo
+        let gt = hi
+        while i < gt {
+            let cur = entries[i]
+            if child_x_lt(cur, pivot) {
+                entries[i] = entries[lt]
+                entries[lt] = cur
+                lt += 1
+                i += 1
+            } else if child_x_lt(pivot, cur) {
+                gt -= 1
+                entries[i] = entries[gt]
+                entries[gt] = cur
+            } else {
+                i += 1
+            }
+        }
+        if k < lt {
+            hi = lt
+        } else if k >= gt {
+            lo = gt
+        } else {
+            return
+        }
+    }
+    for i in (lo + 1)..hi {
+        let key = entries[i]
+        let j = i
+        while j > lo && child_x_lt(key, entries[j - 1]) {
+            entries[j] = entries[j - 1]
+            j -= 1
+        }
+        entries[j] = key
+    }
+}
+
+/// In-place 3-way quickselect on `entries[lo..hi)` by Y center.
+priv fn nth_element_y(mut entries: Vec<ChildRef>, lo_in: u64, k: u64, hi_in: u64) {
+    let lo = lo_in
+    let hi = hi_in
+    while hi - lo > 16 {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let last = hi - 1
+        if child_y_lt(entries[mid], entries[lo]) {
+            let tmp = entries[lo]
+            entries[lo] = entries[mid]
+            entries[mid] = tmp
+        }
+        if child_y_lt(entries[last], entries[mid]) {
+            let tmp = entries[mid]
+            entries[mid] = entries[last]
+            entries[last] = tmp
+            if child_y_lt(entries[mid], entries[lo]) {
+                let tmp2 = entries[lo]
+                entries[lo] = entries[mid]
+                entries[mid] = tmp2
+            }
+        }
+        let pivot = entries[mid]
+        let lt = lo
+        let i = lo
+        let gt = hi
+        while i < gt {
+            let cur = entries[i]
+            if child_y_lt(cur, pivot) {
+                entries[i] = entries[lt]
+                entries[lt] = cur
+                lt += 1
+                i += 1
+            } else if child_y_lt(pivot, cur) {
+                gt -= 1
+                entries[i] = entries[gt]
+                entries[gt] = cur
+            } else {
+                i += 1
+            }
+        }
+        if k < lt {
+            hi = lt
+        } else if k >= gt {
+            lo = gt
+        } else {
+            return
+        }
+    }
+    for i in (lo + 1)..hi {
+        let key = entries[i]
+        let j = i
+        while j > lo && child_y_lt(key, entries[j - 1]) {
+            entries[j] = entries[j - 1]
+            j -= 1
+        }
+        entries[j] = key
+    }
+}
+
+@inline
+priv fn part_offset(idx: u64, base: u64, rem: u64) -> u64 {
+    idx * base + (if idx < rem { idx } else { rem })
+}
+
+/// Partitions `entries[0..n)` in-place along X at all `num_slices` vertical slab boundaries in
+/// `O(n log num_slices)` time with zero heap allocations.
+priv fn partition_slices_x(mut entries: Vec<ChildRef>, n: u64, num_slices: u64) {
+    if num_slices <= 1 || n <= 1 { return }
+    let base = n / num_slices
+    let rem = n % num_slices
+    let st_lo: [u64; 64] = [0u64; 64]
+    let st_hi: [u64; 64] = [0u64; 64]
+    let sp: u64 = 1
+    st_lo[0] = 0
+    st_hi[0] = num_slices
+    let ov_lo: Vec<u64> = []
+    let ov_hi: Vec<u64> = []
+    while sp > 0 || !ov_lo.is_empty() {
+        let s_lo: u64 = 0
+        let s_hi: u64 = 0
+        if !ov_lo.is_empty() {
+            s_lo = ov_lo.try_pop() ?? 0
+            s_hi = ov_hi.try_pop() ?? 0
+        } else {
+            sp -= 1
+            s_lo = st_lo[sp]
+            s_hi = st_hi[sp]
+        }
+        if s_hi - s_lo <= 1 { continue }
+        let s_mid = s_lo + ((s_hi - s_lo) >> 1u64)
+        let i_lo = part_offset(s_lo, base, rem)
+        let i_mid = part_offset(s_mid, base, rem)
+        let i_hi = part_offset(s_hi, base, rem)
+        nth_element_x(mut entries, i_lo, i_mid, i_hi)
+        if s_mid - s_lo > 1 {
+            if sp < 64 && ov_lo.is_empty() {
+                st_lo[sp] = s_lo
+                st_hi[sp] = s_mid
+                sp += 1
+            } else {
+                ov_lo.push(s_lo)
+                ov_hi.push(s_mid)
+            }
+        }
+        if s_hi - s_mid > 1 {
+            if sp < 64 && ov_lo.is_empty() {
+                st_lo[sp] = s_mid
+                st_hi[sp] = s_hi
+                sp += 1
+            } else {
+                ov_lo.push(s_mid)
+                ov_hi.push(s_hi)
+            }
+        }
+    }
+}
+
+/// Partitions `entries[offset .. offset + slen)` in-place along Y at all `slab_nodes` parent
+/// chunk boundaries in `O(slen log slab_nodes)` time with zero heap allocations.
+priv fn partition_chunks_y(mut entries: Vec<ChildRef>, offset: u64, slen: u64, slab_nodes: u64) {
+    if slab_nodes <= 1 || slen <= 1 { return }
+    let base = slen / slab_nodes
+    let rem = slen % slab_nodes
+    let st_lo: [u64; 64] = [0u64; 64]
+    let st_hi: [u64; 64] = [0u64; 64]
+    let sp: u64 = 1
+    st_lo[0] = 0
+    st_hi[0] = slab_nodes
+    let ov_lo: Vec<u64> = []
+    let ov_hi: Vec<u64> = []
+    while sp > 0 || !ov_lo.is_empty() {
+        let c_lo: u64 = 0
+        let c_hi: u64 = 0
+        if !ov_lo.is_empty() {
+            c_lo = ov_lo.try_pop() ?? 0
+            c_hi = ov_hi.try_pop() ?? 0
+        } else {
+            sp -= 1
+            c_lo = st_lo[sp]
+            c_hi = st_hi[sp]
+        }
+        if c_hi - c_lo <= 1 { continue }
+        let c_mid = c_lo + ((c_hi - c_lo) >> 1u64)
+        let i_lo = offset + part_offset(c_lo, base, rem)
+        let i_mid = offset + part_offset(c_mid, base, rem)
+        let i_hi = offset + part_offset(c_hi, base, rem)
+        nth_element_y(mut entries, i_lo, i_mid, i_hi)
+        if c_mid - c_lo > 1 {
+            if sp < 64 && ov_lo.is_empty() {
+                st_lo[sp] = c_lo
+                st_hi[sp] = c_mid
+                sp += 1
+            } else {
+                ov_lo.push(c_lo)
+                ov_hi.push(c_mid)
+            }
+        }
+        if c_hi - c_mid > 1 {
+            if sp < 64 && ov_lo.is_empty() {
+                st_lo[sp] = c_mid
+                st_hi[sp] = c_hi
+                sp += 1
+            } else {
+                ov_lo.push(c_mid)
+                ov_hi.push(c_hi)
+            }
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -358,16 +800,24 @@ pub fn RTree.bulk_load_with_params<T: SpatialObject>(
     let leaves: Vec<Option<T>> = Vec.with_capacity<Option<T>>(total)
     let entries: Vec<ChildRef> = Vec.with_capacity<ChildRef>(total)
     let leaf_id: u64 = 0
+    let has_empty_leaf = false
     for item in move items {
         let env = SpatialObject.envelope(item)
+        if env.is_empty() {
+            has_empty_leaf = true
+        }
         leaves.push(.Some(item))
         entries.push(ChildRef { is_leaf: true, id: leaf_id, env })
         leaf_id += 1
     }
 
-    let parents: Vec<ParentNode> = []
-    let level: u64 = 0
     let max_size = p.max_size
+    let approx_slices = ((total + max_size - 1) / max_size).to_f64().sqrt().ceil().to_u64()
+    let est_parents = total / (max_size - 1) + approx_slices + 32
+    let est_pool = total + est_parents + max_size
+    let parents: Vec<ParentNode> = Vec.with_capacity<ParentNode>(est_parents)
+    let child_pool: Vec<ChildRef> = Vec.with_capacity<ChildRef>(est_pool)
+    let level: u64 = 0
 
     while entries.len() > max_size {
         let n = entries.len()
@@ -375,17 +825,10 @@ pub fn RTree.bulk_load_with_params<T: SpatialObject>(
         let num_slices_f = num_nodes.to_f64().sqrt().ceil()
         let num_slices = std.num.max<u64>(1, num_slices_f.to_u64())
 
-        // Sort current level entries by X center (tie-break by min_x).
-        entries.sort_unstable_by { (a: ChildRef, b: ChildRef) -> Ordering =>
-            let ax = 0.5 * (a.env.min_x + a.env.max_x)
-            let bx = 0.5 * (b.env.min_x + b.env.max_x)
-            match Ord.cmp(ax, bx) {
-                Ordering.Equal => Ord.cmp(a.env.min_x, b.env.min_x),
-                other => other,
-            }
-        }
+        // In-place X partitioning across vertical slabs (zero slab Vec clones).
+        partition_slices_x(mut entries, n, num_slices)
 
-        let next_entries: Vec<ChildRef> = Vec.with_capacity<ChildRef>(num_nodes)
+        let next_entries: Vec<ChildRef> = Vec.with_capacity<ChildRef>(num_nodes + num_slices)
         let base_slice = n / num_slices
         let rem_slice = n % num_slices
         let offset: u64 = 0
@@ -394,60 +837,85 @@ pub fn RTree.bulk_load_with_params<T: SpatialObject>(
             let slen = base_slice + (if s < rem_slice { 1u64 } else { 0u64 })
             if slen == 0 { continue }
 
-            let slab: Vec<ChildRef> = Vec.with_capacity<ChildRef>(slen)
-            for idx in offset..(offset + slen) {
-                slab.push(entries[idx])
-            }
-            offset += slen
-
-            // Sort vertical slab by Y center (tie-break by min_y).
-            slab.sort_unstable_by { (a: ChildRef, b: ChildRef) -> Ordering =>
-                let ay = 0.5 * (a.env.min_y + a.env.max_y)
-                let by = 0.5 * (b.env.min_y + b.env.max_y)
-                match Ord.cmp(ay, by) {
-                    Ordering.Equal => Ord.cmp(a.env.min_y, b.env.min_y),
-                    other => other,
-                }
-            }
-
-            // Pack slab into balanced parent nodes, each with <= max_size children.
             let slab_nodes = (slen + max_size - 1) / max_size
+            // In-place Y partitioning within this vertical slab directly inside `entries`.
+            partition_chunks_y(mut entries, offset, slen, slab_nodes)
+
             let base_chunk = slen / slab_nodes
             let rem_chunk = slen % slab_nodes
-            let pos: u64 = 0
+            let pos = offset
             for c in 0..slab_nodes {
                 let clen = base_chunk + (if c < rem_chunk { 1u64 } else { 0u64 })
-                let children: Vec<ChildRef> = Vec.with_capacity<ChildRef>(clen)
-                let env = Aabb.empty()
-                for j in pos..(pos + clen) {
-                    let ch = slab[j]
-                    env.merge(ch.env)
-                    children.push(ch)
+                let child_start = child_pool.len()
+                let env: Aabb = if !has_empty_leaf {
+                    let first = entries[pos]
+                    let mn_x = first.env.min_x
+                    let mn_y = first.env.min_y
+                    let mx_x = first.env.max_x
+                    let mx_y = first.env.max_y
+                    child_pool.push(first)
+                    for j in (pos + 1)..(pos + clen) {
+                        let ch = entries[j]
+                        mn_x = f64_ord_min(mn_x, ch.env.min_x)
+                        mn_y = f64_ord_min(mn_y, ch.env.min_y)
+                        mx_x = f64_ord_max(mx_x, ch.env.max_x)
+                        mx_y = f64_ord_max(mx_y, ch.env.max_y)
+                        child_pool.push(ch)
+                    }
+                    Aabb { min_x: mn_x, min_y: mn_y, max_x: mx_x, max_y: mx_y }
+                } else {
+                    let acc = Aabb.empty()
+                    for j in pos..(pos + clen) {
+                        let ch = entries[j]
+                        acc.merge(ch.env)
+                        child_pool.push(ch)
+                    }
+                    acc
                 }
                 pos += clen
                 let pid = parents.len()
-                parents.push(ParentNode { env, children, alive: true })
+                parents.push(ParentNode {
+                    env,
+                    child_start,
+                    child_len: clen,
+                    child_cap: clen,
+                    alive: true,
+                })
                 next_entries.push(ChildRef { is_leaf: false, id: pid, env })
             }
+            offset += slen
         }
 
         entries = move next_entries
         level += 1
     }
 
+    let root_start = child_pool.len()
+    let root_len = entries.len()
     let root_env = compute_children_env(entries.view_of())
+    for i in 0..root_len {
+        child_pool.push(entries[i])
+    }
     let root_id = parents.len()
-    parents.push(ParentNode { env: root_env, children: move entries, alive: true })
+    parents.push(ParentNode {
+        env: root_env,
+        child_start: root_start,
+        child_len: root_len,
+        child_cap: root_len,
+        alive: true,
+    })
 
     RTree {
         params: p,
         parents: move parents,
         free_parents: [],
+        child_pool: move child_pool,
         leaves: move leaves,
         free_leaves: [],
         root: root_id,
         height: level,
         count: total,
+        has_empty_leaf,
     }
 }
 
@@ -458,6 +926,9 @@ pub fn RTree.bulk_load_with_params<T: SpatialObject>(
 /// Inserts `item` into the R*-tree using the R* insertion heuristic.
 pub fn RTree.insert<T: SpatialObject>(mut tree: RTree<T>, move item: T) {
     let env = SpatialObject.envelope(item)
+    if env.is_empty() {
+        tree.has_empty_leaf = true
+    }
     let leaf_id = alloc_leaf<T>(mut tree, move item)
     let entry = ChildRef { is_leaf: true, id: leaf_id, env }
     tree.count += 1
@@ -480,10 +951,16 @@ pub fn RTree.insert<T: SpatialObject>(mut tree: RTree<T>, move item: T) {
                 let old_root_id = tree.root
                 let old_root_env = tree.parents[old_root_id].env
                 let new_env = old_root_env.merged(sibling_ref.env)
-                let root_children: Vec<ChildRef> = Vec.with_capacity<ChildRef>(tree.params.max_size + 1)
-                root_children.push(ChildRef { is_leaf: false, id: old_root_id, env: old_root_env })
-                root_children.push(sibling_ref)
-                let new_root_id = alloc_parent<T>(mut tree, new_env, move root_children)
+                let root_pair: [ChildRef; 2] = [
+                    ChildRef { is_leaf: false, id: old_root_id, env: old_root_env },
+                    sibling_ref,
+                ]
+                let new_root_id = alloc_parent_from_slice<T>(
+                    mut tree,
+                    new_env,
+                    root_pair,
+                    tree.params.max_size + 1,
+                )
                 tree.root = new_root_id
                 tree.height += 1
             },
@@ -510,12 +987,13 @@ priv fn insert_at_level<T>(
 ) -> InsertOutcome {
     tree.parents[node_id].env.merge(entry.env)
     if cur_level == target_level {
-        tree.parents[node_id].children.push(entry)
+        parent_push_child<T>(mut tree, node_id, entry)
         return resolve_overflow<T>(mut tree, node_id, cur_level, mut reinserted_mask)
     }
 
     let child_idx = choose_subtree<T>(tree, node_id, cur_level, entry.env)
-    let child_id = tree.parents[node_id].children[child_idx].id
+    let child_pos = tree.parents[node_id].child_start + child_idx
+    let child_id = tree.child_pool[child_pos].id
     let outcome = insert_at_level<T>(
         mut tree,
         child_id,
@@ -524,17 +1002,18 @@ priv fn insert_at_level<T>(
         target_level,
         mut reinserted_mask,
     )
-    tree.parents[node_id].children[child_idx].env = tree.parents[child_id].env
+    let updated_pos = tree.parents[node_id].child_start + child_idx
+    tree.child_pool[updated_pos].env = tree.parents[child_id].env
 
     match outcome {
         .Complete => .Complete,
         .Split(sibling_ref) => {
-            tree.parents[node_id].children.push(sibling_ref)
-            tree.parents[node_id].env = compute_children_env(tree.parents[node_id].children.view_of())
+            parent_push_child<T>(mut tree, node_id, sibling_ref)
+            tree.parents[node_id].env = parent_compute_env<T>(tree, node_id)
             resolve_overflow<T>(mut tree, node_id, cur_level, mut reinserted_mask)
         },
         .Reinsert { entries, level } => {
-            tree.parents[node_id].env = compute_children_env(tree.parents[node_id].children.view_of())
+            tree.parents[node_id].env = parent_compute_env<T>(tree, node_id)
             .Reinsert { entries, level }
         },
     }
@@ -545,13 +1024,15 @@ priv fn insert_at_level<T>(
 /// - Else at `cur_level == 1` (children are leaf-parents), minimize `(overlap_enlargement, area_enlargement, area)`.
 /// - Else minimize `(area_enlargement, area)`.
 priv fn choose_subtree<T>(tree: RTree<T>, node_id: u64, cur_level: u64, ins_env: Aabb) -> u64 {
-    let n = tree.parents[node_id].children.len()
+    let p = tree.parents[node_id]
+    let start = p.child_start
+    let n = p.child_len
     let has_inclusion = false
     let min_inc_area = std.f64.INFINITY
     let best_idx: u64 = 0
 
     for i in 0..n {
-        let env = tree.parents[node_id].children[i].env
+        let env = tree.child_pool[start + i].env
         if env.contains_aabb(ins_env) {
             let a = env.area()
             if !has_inclusion || f64_ord_lt(a, min_inc_area) {
@@ -571,7 +1052,7 @@ priv fn choose_subtree<T>(tree: RTree<T>, node_id: u64, cur_level: u64, ins_env:
     let best_area = std.f64.INFINITY
 
     for i in 0..n {
-        let env = tree.parents[node_id].children[i].env
+        let env = tree.child_pool[start + i].env
         let merged = env.merged(ins_env)
         let ov_inc = 0.0
         if check_overlap {
@@ -579,7 +1060,7 @@ priv fn choose_subtree<T>(tree: RTree<T>, node_id: u64, cur_level: u64, ins_env:
             let new_ov = 0.0
             for j in 0..n {
                 if j != i {
-                    let other = tree.parents[node_id].children[j].env
+                    let other = tree.child_pool[start + j].env
                     old_ov += env.intersection_area(other)
                     new_ov += merged.intersection_area(other)
                 }
@@ -592,10 +1073,10 @@ priv fn choose_subtree<T>(tree: RTree<T>, node_id: u64, cur_level: u64, ins_env:
             true
         } else if f64_ord_lt(ov_inc, best_ov) {
             true
-        } else if Ord.cmp(ov_inc, best_ov) is Ordering.Equal {
+        } else if !f64_ord_lt(best_ov, ov_inc) {
             if f64_ord_lt(da, best_da) {
                 true
-            } else if Ord.cmp(da, best_da) is Ordering.Equal {
+            } else if !f64_ord_lt(best_da, da) {
                 f64_ord_lt(area, best_area)
             } else {
                 false
@@ -619,7 +1100,7 @@ priv fn resolve_overflow<T>(
     cur_level: u64,
     mut reinserted_mask: u64,
 ) -> InsertOutcome {
-    if tree.parents[node_id].children.len() <= tree.params.max_size {
+    if tree.parents[node_id].child_len <= tree.params.max_size {
         return .Complete
     }
     let can_reinsert = cur_level < tree.height
@@ -638,53 +1119,68 @@ priv fn resolve_overflow<T>(
 
 /// Detaches the `reinsertion_count` children farthest from `node_id`'s envelope center.
 priv fn detach_for_reinsertion<T>(mut tree: RTree<T>, node_id: u64) -> Vec<ChildRef> {
-    let center = tree.parents[node_id].env.center()
-    tree.parents[node_id].children.sort_unstable_by { (a: ChildRef, b: ChildRef) -> Ordering =>
+    let p_node = tree.parents[node_id]
+    let center = p_node.env.center()
+    let n = p_node.child_len
+    let start = p_node.child_start
+    let tmp: Vec<ChildRef> = Vec.with_capacity<ChildRef>(n)
+    for i in 0..n {
+        tmp.push(tree.child_pool[start + i])
+    }
+    tmp.sort_unstable_by { (a: ChildRef, b: ChildRef) -> Ordering =>
         let da = euclidean_distance_sq_coord(a.env.center(), center)
         let db = euclidean_distance_sq_coord(b.env.center(), center)
         Ord.cmp(da, db)
     }
-    let n = tree.parents[node_id].children.len()
-    let p = tree.params.reinsertion_count
-    let keep = if n > p { n - p } else { 1 }
+    let rc = tree.params.reinsertion_count
+    let keep = if n > rc { n - rc } else { 1 }
+    let kept_env = Aabb.empty()
+    for i in 0..keep {
+        let c = tmp[i]
+        kept_env.merge(c.env)
+        tree.child_pool[start + i] = c
+    }
+    tree.parents[node_id].child_len = keep
+    tree.parents[node_id].env = kept_env
+
     let detached: Vec<ChildRef> = Vec.with_capacity<ChildRef>(n - keep)
     for i in keep..n {
-        detached.push(tree.parents[node_id].children[i])
+        detached.push(tmp[i])
     }
-    tree.parents[node_id].children.truncate(keep)
-    tree.parents[node_id].env = compute_children_env(tree.parents[node_id].children.view_of())
     detached
 }
 
 /// Sorts `entries` along `axis` (`0` = X, `1` = Y), either by lower bound (`by_upper == false`)
 /// or upper bound (`by_upper == true`), matching Beckmann et al. R*-tree split distributions.
 priv fn sort_children_axis(mut entries: Vec<ChildRef>, axis: u64, by_upper: bool) {
-    entries.sort_unstable_by { (a: ChildRef, b: ChildRef) -> Ordering =>
-        if axis == 0 {
-            if by_upper {
-                match Ord.cmp(a.env.max_x, b.env.max_x) {
-                    Ordering.Equal => Ord.cmp(a.env.min_x, b.env.min_x),
-                    other => other,
+    let n = entries.len()
+    for i in 1..n {
+        let key = entries[i]
+        let j = i
+        while j > 0 {
+            let prev = entries[j - 1]
+            let less = if axis == 0 {
+                if by_upper {
+                    f64_ord_lt(key.env.max_x, prev.env.max_x)
+                        || (!f64_ord_lt(prev.env.max_x, key.env.max_x) && f64_ord_lt(key.env.min_x, prev.env.min_x))
+                } else {
+                    f64_ord_lt(key.env.min_x, prev.env.min_x)
+                        || (!f64_ord_lt(prev.env.min_x, key.env.min_x) && f64_ord_lt(key.env.max_x, prev.env.max_x))
                 }
             } else {
-                match Ord.cmp(a.env.min_x, b.env.min_x) {
-                    Ordering.Equal => Ord.cmp(a.env.max_x, b.env.max_x),
-                    other => other,
+                if by_upper {
+                    f64_ord_lt(key.env.max_y, prev.env.max_y)
+                        || (!f64_ord_lt(prev.env.max_y, key.env.max_y) && f64_ord_lt(key.env.min_y, prev.env.min_y))
+                } else {
+                    f64_ord_lt(key.env.min_y, prev.env.min_y)
+                        || (!f64_ord_lt(prev.env.min_y, key.env.min_y) && f64_ord_lt(key.env.max_y, prev.env.max_y))
                 }
             }
-        } else {
-            if by_upper {
-                match Ord.cmp(a.env.max_y, b.env.max_y) {
-                    Ordering.Equal => Ord.cmp(a.env.min_y, b.env.min_y),
-                    other => other,
-                }
-            } else {
-                match Ord.cmp(a.env.min_y, b.env.min_y) {
-                    Ordering.Equal => Ord.cmp(a.env.max_y, b.env.max_y),
-                    other => other,
-                }
-            }
+            if !less { break }
+            entries[j] = prev
+            j -= 1
         }
+        entries[j] = key
     }
 }
 
@@ -692,7 +1188,6 @@ priv fn sort_children_axis(mut entries: Vec<ChildRef>, axis: u64, by_upper: bool
 /// one sorted order of `entries`, and tracks the best `(overlap, area, split_idx)`.
 priv fn eval_axis_order(entries: [ChildRef], min_size: u64) -> (f64, f64, f64, u64) {
     let n = entries.len
-    // Precompute prefix envelopes `prefix[i] = union(entries[0..=i])` and suffix `suffix[i] = union(entries[i..n])`.
     let prefix: Vec<Aabb> = Vec.with_capacity<Aabb>(n)
     let acc_l = Aabb.empty()
     for i in 0..n {
@@ -722,7 +1217,7 @@ priv fn eval_axis_order(entries: [ChildRef], min_size: u64) -> (f64, f64, f64, u
         let area = left_env.area() + right_env.area()
         if k == min_size
             || f64_ord_lt(ov, best_ov)
-            || (Ord.cmp(ov, best_ov) is Ordering.Equal && f64_ord_lt(area, best_area))
+            || (!f64_ord_lt(best_ov, ov) && f64_ord_lt(area, best_area))
         {
             best_ov = ov
             best_area = area
@@ -738,7 +1233,12 @@ priv fn eval_axis_order(entries: [ChildRef], min_size: u64) -> (f64, f64, f64, u
 ///    `(overlap_area, total_area)`.
 priv fn split_node<T>(mut tree: RTree<T>, node_id: u64) -> ChildRef {
     let min_size = tree.params.min_size
-    let work: Vec<ChildRef> = tree.parents[node_id].children.clone()
+    let p_node = tree.parents[node_id]
+    let n = p_node.child_len
+    let work: Vec<ChildRef> = Vec.with_capacity<ChildRef>(n)
+    for i in 0..n {
+        work.push(tree.child_pool[p_node.child_start + i])
+    }
 
     // Evaluate X axis (lower & upper)
     sort_children_axis(mut work, 0, false)
@@ -757,7 +1257,7 @@ priv fn split_node<T>(mut tree: RTree<T>, node_id: u64) -> ChildRef {
     let win_axis: u64 = if f64_ord_le(margin_x, margin_y) { 0 } else { 1 }
     let (win_upper, win_k) = if win_axis == 0 {
         if f64_ord_lt(ovx_hi, ovx_lo)
-            || (Ord.cmp(ovx_hi, ovx_lo) is Ordering.Equal && f64_ord_lt(ax_hi, ax_lo))
+            || (!f64_ord_lt(ovx_lo, ovx_hi) && f64_ord_lt(ax_hi, ax_lo))
         {
             (true, kx_hi)
         } else {
@@ -765,7 +1265,7 @@ priv fn split_node<T>(mut tree: RTree<T>, node_id: u64) -> ChildRef {
         }
     } else {
         if f64_ord_lt(ovy_hi, ovy_lo)
-            || (Ord.cmp(ovy_hi, ovy_lo) is Ordering.Equal && f64_ord_lt(ay_hi, ay_lo))
+            || (!f64_ord_lt(ovy_lo, ovy_hi) && f64_ord_lt(ay_hi, ay_lo))
         {
             (true, ky_hi)
         } else {
@@ -774,26 +1274,22 @@ priv fn split_node<T>(mut tree: RTree<T>, node_id: u64) -> ChildRef {
     }
 
     sort_children_axis(mut work, win_axis, win_upper)
-    let n = work.len()
-    let left_children: Vec<ChildRef> = Vec.with_capacity<ChildRef>(tree.params.max_size + 1)
-    let right_children: Vec<ChildRef> = Vec.with_capacity<ChildRef>(tree.params.max_size + 1)
     let left_env = Aabb.empty()
     let right_env = Aabb.empty()
     for i in 0..win_k {
-        let c = work[i]
-        left_env.merge(c.env)
-        left_children.push(c)
+        left_env.merge(work[i].env)
     }
     for i in win_k..n {
-        let c = work[i]
-        right_env.merge(c.env)
-        right_children.push(c)
+        right_env.merge(work[i].env)
     }
 
-    tree.parents[node_id].children = move left_children
-    tree.parents[node_id].env = left_env
-
-    let sib_id = alloc_parent<T>(mut tree, right_env, move right_children)
+    parent_set_children<T>(mut tree, node_id, work.view_of()[0..win_k], left_env)
+    let sib_id = alloc_parent_from_slice<T>(
+        mut tree,
+        right_env,
+        work.view_of()[win_k..n],
+        tree.params.max_size + 1,
+    )
     ChildRef { is_leaf: false, id: sib_id, env: right_env }
 }
 
@@ -827,9 +1323,10 @@ priv fn remove_recursive<T: Eq>(
     target_env: Aabb,
     target: T,
 ) -> Option<T> {
-    let n = tree.parents[node_id].children.len()
+    let n = tree.parents[node_id].child_len
+    let start = tree.parents[node_id].child_start
     for i in 0..n {
-        let child = tree.parents[node_id].children[i]
+        let child = tree.child_pool[start + i]
         if !child.env.intersects(target_env) { continue }
         if child.is_leaf {
             let matches = match tree.leaves[child.id] {
@@ -839,20 +1336,21 @@ priv fn remove_recursive<T: Eq>(
             if matches {
                 let slot = replace_slot<Option<T>>(mut tree.leaves[child.id], .None)
                 tree.free_leaves.push(child.id)
-                let _ = tree.parents[node_id].children.swap_remove(i) ?? child
-                tree.parents[node_id].env = compute_children_env(tree.parents[node_id].children.view_of())
+                parent_swap_remove_child<T>(mut tree, node_id, i)
+                tree.parents[node_id].env = parent_compute_env<T>(tree, node_id)
                 return slot
             }
         } else {
             let res = remove_recursive<T>(mut tree, child.id, target_env, target)
             if res is .Some(_) {
-                if tree.parents[child.id].children.is_empty() {
+                if tree.parents[child.id].child_len == 0 {
                     free_parent<T>(mut tree, child.id)
-                    let _ = tree.parents[node_id].children.swap_remove(i) ?? child
+                    parent_swap_remove_child<T>(mut tree, node_id, i)
                 } else {
-                    tree.parents[node_id].children[i].env = tree.parents[child.id].env
+                    let cur_start = tree.parents[node_id].child_start
+                    tree.child_pool[cur_start + i].env = tree.parents[child.id].env
                 }
-                tree.parents[node_id].env = compute_children_env(tree.parents[node_id].children.view_of())
+                tree.parents[node_id].env = parent_compute_env<T>(tree, node_id)
                 return res
             }
         }
@@ -876,9 +1374,10 @@ priv fn remove_at_point_recursive<T: PointDistance>(
     node_id: u64,
     point: Coord,
 ) -> Option<T> {
-    let n = tree.parents[node_id].children.len()
+    let n = tree.parents[node_id].child_len
+    let start = tree.parents[node_id].child_start
     for i in 0..n {
-        let child = tree.parents[node_id].children[i]
+        let child = tree.child_pool[start + i]
         if !child.env.contains_point(point) { continue }
         if child.is_leaf {
             let matches = match tree.leaves[child.id] {
@@ -888,20 +1387,21 @@ priv fn remove_at_point_recursive<T: PointDistance>(
             if matches {
                 let slot = replace_slot<Option<T>>(mut tree.leaves[child.id], .None)
                 tree.free_leaves.push(child.id)
-                let _ = tree.parents[node_id].children.swap_remove(i) ?? child
-                tree.parents[node_id].env = compute_children_env(tree.parents[node_id].children.view_of())
+                parent_swap_remove_child<T>(mut tree, node_id, i)
+                tree.parents[node_id].env = parent_compute_env<T>(tree, node_id)
                 return slot
             }
         } else {
             let res = remove_at_point_recursive<T>(mut tree, child.id, point)
             if res is .Some(_) {
-                if tree.parents[child.id].children.is_empty() {
+                if tree.parents[child.id].child_len == 0 {
                     free_parent<T>(mut tree, child.id)
-                    let _ = tree.parents[node_id].children.swap_remove(i) ?? child
+                    parent_swap_remove_child<T>(mut tree, node_id, i)
                 } else {
-                    tree.parents[node_id].children[i].env = tree.parents[child.id].env
+                    let cur_start = tree.parents[node_id].child_start
+                    tree.child_pool[cur_start + i].env = tree.parents[child.id].env
                 }
-                tree.parents[node_id].env = compute_children_env(tree.parents[node_id].children.view_of())
+                tree.parents[node_id].env = parent_compute_env<T>(tree, node_id)
                 return res
             }
         }
@@ -912,13 +1412,14 @@ priv fn remove_at_point_recursive<T: PointDistance>(
 priv fn finish_removal<T>(mut tree: RTree<T>) {
     tree.count -= 1
     if tree.count == 0 {
-        tree.parents[tree.root].children.clear()
+        tree.parents[tree.root].child_len = 0
         tree.parents[tree.root].env = Aabb.empty()
         tree.height = 0
+        tree.has_empty_leaf = false
         return
     }
-    while tree.height > 0 && tree.parents[tree.root].children.len() == 1 {
-        let only = tree.parents[tree.root].children[0]
+    while tree.height > 0 && tree.parents[tree.root].child_len == 1 {
+        let only = tree.child_pool[tree.parents[tree.root].child_start]
         if only.is_leaf { break }
         let old_root = tree.root
         tree.root = only.id
@@ -928,26 +1429,45 @@ priv fn finish_removal<T>(mut tree: RTree<T>) {
 }
 
 // -----------------------------------------------------------------------------
-// Spatial Queries (Envelope, Radius, Point, Membership)
+// Spatial Queries (Iterative Stack-Based Traversal, Zero Heap Scratch)
 // -----------------------------------------------------------------------------
 
 /// Returns `true` if the tree contains an item equal to `target`.
 pub fn RTree.contains<T: SpatialObject + Eq>(tree: RTree<T>, target: T) -> bool {
     if tree.count == 0 { return false }
     let env = SpatialObject.envelope(target)
-    contains_recursive<T>(tree, tree.root, env, target)
-}
-
-priv fn contains_recursive<T: Eq>(tree: RTree<T>, node_id: u64, env: Aabb, target: T) -> bool {
-    if !tree.parents[node_id].env.intersects(env) { return false }
-    let n = tree.parents[node_id].children.len()
-    for i in 0..n {
-        let child = tree.parents[node_id].children[i]
-        if !child.env.intersects(env) { continue }
-        if child.is_leaf {
-            if tree.leaves[child.id] is .Some(v) && v == target { return true }
-        } else if contains_recursive<T>(tree, child.id, env, target) {
-            return true
+    if !tree.parents[tree.root].env.intersects(env) { return false }
+    let st: [u64; 64] = [0u64; 64]
+    let sp: u64 = 1
+    st[0] = tree.root
+    let ov: Vec<u64> = []
+    let no_empty = !tree.has_empty_leaf && !env.is_empty()
+    while sp > 0 || !ov.is_empty() {
+        let node_id: u64 = if !ov.is_empty() {
+            ov.try_pop() ?? 0
+        } else {
+            sp -= 1
+            st[sp]
+        }
+        let node = tree.parents[node_id]
+        let start = node.child_start
+        let end = start + node.child_len
+        for idx in start..end {
+            let child = tree.child_pool[idx]
+            let hit = if no_empty {
+                aabb_intersects_fast(child.env, env)
+            } else {
+                child.env.intersects(env)
+            }
+            if !hit { continue }
+            if child.is_leaf {
+                if tree.leaves[child.id] is .Some(v) && v == target { return true }
+            } else if sp < 64 && ov.is_empty() {
+                st[sp] = child.id
+                sp += 1
+            } else {
+                ov.push(child.id)
+            }
         }
     }
     false
@@ -956,26 +1476,34 @@ priv fn contains_recursive<T: Eq>(tree: RTree<T>, node_id: u64, env: Aabb, targe
 /// Returns the first element whose `distance_2(point) == 0.0`, or `.None`.
 pub fn RTree.locate_at_point<T: PointDistance + std.Clone>(tree: RTree<T>, point: Coord) -> Option<T> {
     if tree.count == 0 { return .None }
-    locate_at_point_recursive<T>(tree, tree.root, point)
-}
-
-priv fn locate_at_point_recursive<T: PointDistance + std.Clone>(
-    tree: RTree<T>,
-    node_id: u64,
-    point: Coord,
-) -> Option<T> {
-    if !tree.parents[node_id].env.contains_point(point) { return .None }
-    let n = tree.parents[node_id].children.len()
-    for i in 0..n {
-        let child = tree.parents[node_id].children[i]
-        if !child.env.contains_point(point) { continue }
-        if child.is_leaf {
-            if tree.leaves[child.id] is .Some(v) && PointDistance.distance_2(v, point) == 0.0 {
-                return .Some(v.clone())
-            }
+    if !tree.parents[tree.root].env.contains_point(point) { return .None }
+    let st: [u64; 64] = [0u64; 64]
+    let sp: u64 = 1
+    st[0] = tree.root
+    let ov: Vec<u64> = []
+    while sp > 0 || !ov.is_empty() {
+        let node_id: u64 = if !ov.is_empty() {
+            ov.try_pop() ?? 0
         } else {
-            let found = locate_at_point_recursive<T>(tree, child.id, point)
-            if found is .Some(_) { return found }
+            sp -= 1
+            st[sp]
+        }
+        let node = tree.parents[node_id]
+        let start = node.child_start
+        let end = start + node.child_len
+        for idx in start..end {
+            let child = tree.child_pool[idx]
+            if !child.env.contains_point(point) { continue }
+            if child.is_leaf {
+                if tree.leaves[child.id] is .Some(v) && PointDistance.distance_2(v, point) == 0.0 {
+                    return .Some(v.clone())
+                }
+            } else if sp < 64 && ov.is_empty() {
+                st[sp] = child.id
+                sp += 1
+            } else {
+                ov.push(child.id)
+            }
         }
     }
     .None
@@ -985,7 +1513,82 @@ priv fn locate_at_point_recursive<T: PointDistance + std.Clone>(
 pub fn RTree.locate_in_envelope<T: std.Clone>(tree: RTree<T>, env: Aabb) -> Vec<T> {
     let out: Vec<T> = []
     if tree.count == 0 || env.is_empty() { return out }
-    locate_in_env_rec<T>(tree, tree.root, env, false, mut out)
+    let root_env = tree.parents[tree.root].env
+    let no_empty = !tree.has_empty_leaf
+    if no_empty {
+        if !aabb_intersects_fast(root_env, env) { return out }
+    } else if !root_env.intersects(env) {
+        return out
+    }
+
+    let st: [u64; 64] = [0u64; 64]
+    let sp: u64 = 1
+    st[0] = tree.root
+    let ov: Vec<u64> = []
+
+    if no_empty {
+        while sp > 0 || !ov.is_empty() {
+            let node_id: u64 = if !ov.is_empty() {
+                ov.try_pop() ?? 0
+            } else {
+                sp -= 1
+                st[sp]
+            }
+            let node = tree.parents[node_id]
+            if aabb_contains_fast(env, node.env) {
+                collect_subtree_iter<T>(tree, node_id, mut out)
+                continue
+            }
+            let start = node.child_start
+            let end = start + node.child_len
+            for idx in start..end {
+                let child = tree.child_pool[idx]
+                if child.is_leaf {
+                    if aabb_contains_fast(env, child.env) {
+                        if tree.leaves[child.id] is .Some(v) {
+                            out.push(v.clone())
+                        }
+                    }
+                } else if aabb_intersects_fast(child.env, env) {
+                    if sp < 64 && ov.is_empty() {
+                        st[sp] = child.id
+                        sp += 1
+                    } else {
+                        ov.push(child.id)
+                    }
+                }
+            }
+        }
+    } else {
+        while sp > 0 || !ov.is_empty() {
+            let node_id: u64 = if !ov.is_empty() {
+                ov.try_pop() ?? 0
+            } else {
+                sp -= 1
+                st[sp]
+            }
+            let node = tree.parents[node_id]
+            let start = node.child_start
+            let end = start + node.child_len
+            for idx in start..end {
+                let child = tree.child_pool[idx]
+                if child.is_leaf {
+                    if env.contains_aabb(child.env) {
+                        if tree.leaves[child.id] is .Some(v) {
+                            out.push(v.clone())
+                        }
+                    }
+                } else if child.env.intersects(env) {
+                    if sp < 64 && ov.is_empty() {
+                        st[sp] = child.id
+                        sp += 1
+                    } else {
+                        ov.push(child.id)
+                    }
+                }
+            }
+        }
+    }
     out
 }
 
@@ -993,34 +1596,79 @@ pub fn RTree.locate_in_envelope<T: std.Clone>(tree: RTree<T>, env: Aabb) -> Vec<
 pub fn RTree.locate_in_envelope_intersecting<T: std.Clone>(tree: RTree<T>, env: Aabb) -> Vec<T> {
     let out: Vec<T> = []
     if tree.count == 0 || env.is_empty() { return out }
-    locate_in_env_rec<T>(tree, tree.root, env, true, mut out)
-    out
-}
+    let root_env = tree.parents[tree.root].env
+    let no_empty = !tree.has_empty_leaf
+    if no_empty {
+        if !aabb_intersects_fast(root_env, env) { return out }
+    } else if !root_env.intersects(env) {
+        return out
+    }
 
-priv fn locate_in_env_rec<T: std.Clone>(
-    tree: RTree<T>,
-    node_id: u64,
-    env: Aabb,
-    intersecting: bool,
-    mut out: Vec<T>,
-) {
-    if !tree.parents[node_id].env.intersects(env) { return }
-    let n = tree.parents[node_id].children.len()
-    for i in 0..n {
-        let child = tree.parents[node_id].children[i]
-        if child.is_leaf {
-            let hit = if intersecting {
-                child.env.intersects(env)
+    let st: [u64; 64] = [0u64; 64]
+    let sp: u64 = 1
+    st[0] = tree.root
+    let ov: Vec<u64> = []
+
+    if no_empty {
+        while sp > 0 || !ov.is_empty() {
+            let node_id: u64 = if !ov.is_empty() {
+                ov.try_pop() ?? 0
             } else {
-                env.contains_aabb(child.env)
+                sp -= 1
+                st[sp]
             }
-            if hit && tree.leaves[child.id] is .Some(v) {
-                out.push(v.clone())
+            let node = tree.parents[node_id]
+            if aabb_contains_fast(env, node.env) {
+                collect_subtree_iter<T>(tree, node_id, mut out)
+                continue
             }
-        } else if child.env.intersects(env) {
-            locate_in_env_rec<T>(tree, child.id, env, intersecting, mut out)
+            let start = node.child_start
+            let end = start + node.child_len
+            for idx in start..end {
+                let child = tree.child_pool[idx]
+                if aabb_intersects_fast(child.env, env) {
+                    if child.is_leaf {
+                        if tree.leaves[child.id] is .Some(v) {
+                            out.push(v.clone())
+                        }
+                    } else if sp < 64 && ov.is_empty() {
+                        st[sp] = child.id
+                        sp += 1
+                    } else {
+                        ov.push(child.id)
+                    }
+                }
+            }
+        }
+    } else {
+        while sp > 0 || !ov.is_empty() {
+            let node_id: u64 = if !ov.is_empty() {
+                ov.try_pop() ?? 0
+            } else {
+                sp -= 1
+                st[sp]
+            }
+            let node = tree.parents[node_id]
+            let start = node.child_start
+            let end = start + node.child_len
+            for idx in start..end {
+                let child = tree.child_pool[idx]
+                if child.env.intersects(env) {
+                    if child.is_leaf {
+                        if tree.leaves[child.id] is .Some(v) {
+                            out.push(v.clone())
+                        }
+                    } else if sp < 64 && ov.is_empty() {
+                        st[sp] = child.id
+                        sp += 1
+                    } else {
+                        ov.push(child.id)
+                    }
+                }
+            }
         }
     }
+    out
 }
 
 /// Returns all elements whose exact squared distance to `query` is `<= max_distance_2`.
@@ -1031,91 +1679,211 @@ pub fn RTree.locate_within_distance<T: PointDistance + std.Clone>(
 ) -> Vec<T> {
     let out: Vec<T> = []
     if tree.count == 0 || max_distance_2 < 0.0 { return out }
-    locate_within_dist_rec<T>(tree, tree.root, query, max_distance_2, mut out)
+    let no_empty = !tree.has_empty_leaf
+    let qx = query.x
+    let qy = query.y
+    let root_d2 = if no_empty {
+        aabb_distance_2_fast(tree.parents[tree.root].env, qx, qy)
+    } else {
+        tree.parents[tree.root].env.distance_2(query)
+    }
+    if !f64_ord_le(root_d2, max_distance_2) { return out }
+
+    let st: [u64; 64] = [0u64; 64]
+    let sp: u64 = 1
+    st[0] = tree.root
+    let ov: Vec<u64> = []
+    while sp > 0 || !ov.is_empty() {
+        let node_id: u64 = if !ov.is_empty() {
+            ov.try_pop() ?? 0
+        } else {
+            sp -= 1
+            st[sp]
+        }
+        let node = tree.parents[node_id]
+        let start = node.child_start
+        let end = start + node.child_len
+        for idx in start..end {
+            let child = tree.child_pool[idx]
+            let env_d2 = if no_empty {
+                aabb_distance_2_fast(child.env, qx, qy)
+            } else {
+                child.env.distance_2(query)
+            }
+            if !f64_ord_le(env_d2, max_distance_2) { continue }
+            if child.is_leaf {
+                if tree.leaves[child.id] is .Some(v) {
+                    let d2 = PointDistance.distance_2(v, query)
+                    if f64_ord_le(d2, max_distance_2) {
+                        out.push(v.clone())
+                    }
+                }
+            } else if sp < 64 && ov.is_empty() {
+                st[sp] = child.id
+                sp += 1
+            } else {
+                ov.push(child.id)
+            }
+        }
+    }
     out
 }
 
-priv fn locate_within_dist_rec<T: PointDistance + std.Clone>(
-    tree: RTree<T>,
-    node_id: u64,
-    query: Coord,
-    max_dist_2: f64,
-    mut out: Vec<T>,
-) {
-    if !f64_ord_le(tree.parents[node_id].env.distance_2(query), max_dist_2) { return }
-    let n = tree.parents[node_id].children.len()
-    for i in 0..n {
-        let child = tree.parents[node_id].children[i]
-        if !f64_ord_le(child.env.distance_2(query), max_dist_2) { continue }
-        if child.is_leaf {
-            if tree.leaves[child.id] is .Some(v) {
-                let d2 = PointDistance.distance_2(v, query)
-                if f64_ord_le(d2, max_dist_2) {
-                    out.push(v.clone())
-                }
-            }
+// -----------------------------------------------------------------------------
+// Compact Binary Min-Heap & Best-First k-Nearest Neighbors
+// -----------------------------------------------------------------------------
+
+@inline
+priv fn knn_heap_push(mut heap: Vec<KnnHeapEntry>, entry: KnnHeapEntry) {
+    let idx = heap.len()
+    heap.push(entry)
+    while idx > 0 {
+        let parent = (idx - 1) >> 1u64
+        let pe = heap[parent]
+        if f64_ord_lt(entry.dist_2, pe.dist_2) {
+            heap[idx] = pe
+            idx = parent
         } else {
-            locate_within_dist_rec<T>(tree, child.id, query, max_dist_2, mut out)
+            break
         }
+    }
+    heap[idx] = entry
+}
+
+@inline
+priv fn knn_heap_pop(mut heap: Vec<KnnHeapEntry>) -> KnnHeapEntry {
+    let top = heap[0]
+    let last_idx = heap.len() - 1
+    let last = heap[last_idx]
+    heap.truncate(last_idx)
+    if last_idx > 0 {
+        let idx: u64 = 0
+        while true {
+            let left = (idx << 1u64) + 1
+            if left >= last_idx { break }
+            let right = left + 1
+            let best = if right < last_idx && f64_ord_lt(heap[right].dist_2, heap[left].dist_2) {
+                right
+            } else {
+                left
+            }
+            if f64_ord_lt(heap[best].dist_2, last.dist_2) {
+                heap[idx] = heap[best]
+                idx = best
+            } else {
+                break
+            }
+        }
+        heap[idx] = last
+    }
+    top
+}
+
+/// Fixed-capacity stack max-heap tracking the `want` (`<= 32`) smallest leaf distances seen so far.
+/// Returns the updated k-th distance upper bound (`INFINITY` while `len < want`).
+@inline
+priv fn topk_push_small(mut buf: [f64; 32], mut len: u64, want: u64, val: f64) -> f64 {
+    if len < want {
+        let idx = len
+        len += 1
+        while idx > 0 {
+            let p = (idx - 1) >> 1u64
+            if f64_ord_lt(buf[p], val) {
+                buf[idx] = buf[p]
+                idx = p
+            } else {
+                break
+            }
+        }
+        buf[idx] = val
+        if len == want { buf[0] } else { std.f64.INFINITY }
+    } else if f64_ord_lt(val, buf[0]) {
+        let idx: u64 = 0
+        while true {
+            let left = (idx << 1u64) + 1
+            if left >= want { break }
+            let right = left + 1
+            let largest = if right < want && f64_ord_lt(buf[left], buf[right]) { right } else { left }
+            if f64_ord_lt(val, buf[largest]) {
+                buf[idx] = buf[largest]
+                idx = largest
+            } else {
+                break
+            }
+        }
+        buf[idx] = val
+        buf[0]
+    } else {
+        buf[0]
     }
 }
 
-// -----------------------------------------------------------------------------
-// Best-First k-Nearest Neighbors (Min-Heap Priority Queue, Non-Linear)
-// -----------------------------------------------------------------------------
-
-/// Finds the single nearest neighbor to `query` and its squared distance using a min-heap
+/// Finds the single nearest neighbor to `query` and its squared distance using a compact min-heap
 /// with Roussopoulos `min_max_dist_2` pruning.
 pub fn RTree.nearest_neighbor_with_distance_2<T: PointDistance + std.Clone>(
     tree: RTree<T>,
     query: Coord,
 ) -> Option<(T, f64)> {
     if tree.count == 0 { return .None }
-    let pq: std.BinaryHeap<std.Reverse<KnnQueueItem>> = std.BinaryHeap.new<std.Reverse<KnnQueueItem>>()
+    let heap: Vec<KnnHeapEntry> = Vec.with_capacity<KnnHeapEntry>(32)
     let smallest_min_max = std.f64.INFINITY
+    let no_empty = !tree.has_empty_leaf
+    let qx = query.x
+    let qy = query.y
 
-    // Seed heap with children of root using minimax upper-bound pruning.
-    let rn = tree.parents[tree.root].children.len()
-    for i in 0..rn {
-        let child = tree.parents[tree.root].children[i]
+    let root_node = tree.parents[tree.root]
+    let r_start = root_node.child_start
+    let r_end = r_start + root_node.child_len
+    for idx in r_start..r_end {
+        let child = tree.child_pool[idx]
         let lb = if child.is_leaf {
+            let env_d2 = if no_empty { aabb_distance_2_fast(child.env, qx, qy) } else { child.env.distance_2(query) }
+            if !f64_ord_le(env_d2, smallest_min_max) { continue }
             match tree.leaves[child.id] {
                 .Some(v) => PointDistance.distance_2(v, query),
                 .None => std.f64.INFINITY,
             }
         } else {
-            child.env.distance_2(query)
+            if no_empty { aabb_distance_2_fast(child.env, qx, qy) } else { child.env.distance_2(query) }
         }
         if f64_ord_le(lb, smallest_min_max) {
             let mm = if child.is_leaf { lb } else { child.env.min_max_dist_2(query) }
             smallest_min_max = f64_ord_min(smallest_min_max, mm)
-            pq.push(std.Reverse.new<KnnQueueItem>(KnnQueueItem { dist_2: lb, is_leaf: child.is_leaf, id: child.id }))
+            let tag = (child.id << 1u64) | (if child.is_leaf { 1u64 } else { 0u64 })
+            knn_heap_push(mut heap, KnnHeapEntry { dist_2: lb, tagged_id: tag })
         }
     }
 
-    while pq.pop() is .Some(rev) {
-        let cur = std.Reverse.into_inner<KnnQueueItem>(move rev)
-        if cur.is_leaf {
-            if tree.leaves[cur.id] is .Some(v) {
+    while !heap.is_empty() {
+        let cur = knn_heap_pop(mut heap)
+        let is_leaf = (cur.tagged_id & 1u64) != 0
+        let cid = cur.tagged_id >> 1u64
+        if is_leaf {
+            if tree.leaves[cid] is .Some(v) {
                 return .Some((v.clone(), cur.dist_2))
             }
         } else {
             if f64_ord_lt(smallest_min_max, cur.dist_2) { continue }
-            let cn = tree.parents[cur.id].children.len()
-            for i in 0..cn {
-                let child = tree.parents[cur.id].children[i]
+            let node = tree.parents[cid]
+            let c_start = node.child_start
+            let c_end = c_start + node.child_len
+            for idx in c_start..c_end {
+                let child = tree.child_pool[idx]
                 let lb = if child.is_leaf {
+                    let env_d2 = if no_empty { aabb_distance_2_fast(child.env, qx, qy) } else { child.env.distance_2(query) }
+                    if !f64_ord_le(env_d2, smallest_min_max) { continue }
                     match tree.leaves[child.id] {
                         .Some(v) => PointDistance.distance_2(v, query),
                         .None => std.f64.INFINITY,
                     }
                 } else {
-                    child.env.distance_2(query)
+                    if no_empty { aabb_distance_2_fast(child.env, qx, qy) } else { child.env.distance_2(query) }
                 }
                 if f64_ord_le(lb, smallest_min_max) {
                     let mm = if child.is_leaf { lb } else { child.env.min_max_dist_2(query) }
                     smallest_min_max = f64_ord_min(smallest_min_max, mm)
-                    pq.push(std.Reverse.new<KnnQueueItem>(KnnQueueItem { dist_2: lb, is_leaf: child.is_leaf, id: child.id }))
+                    let tag = (child.id << 1u64) | (if child.is_leaf { 1u64 } else { 0u64 })
+                    knn_heap_push(mut heap, KnnHeapEntry { dist_2: lb, tagged_id: tag })
                 }
             }
         }
@@ -1131,7 +1899,7 @@ pub fn RTree.nearest_neighbor<T: PointDistance + std.Clone>(tree: RTree<T>, quer
     }
 }
 
-/// Best-first k-NN search via `std.BinaryHeap<std.Reverse<...>>` returning up to `k` nearest
+/// Best-first k-NN search via a compact 16-byte binary min-heap returning up to `k` nearest
 /// `(item, distance_2)` pairs in non-decreasing distance order, plus the count of internal parent
 /// nodes expanded (proving sub-linear pruning).
 pub fn RTree.nearest_neighbors_k_stats<T: PointDistance + std.Clone>(
@@ -1144,32 +1912,59 @@ pub fn RTree.nearest_neighbors_k_stats<T: PointDistance + std.Clone>(
     }
     let want = std.num.min<u64>(k, tree.count)
     let out: Vec<(T, f64)> = Vec.with_capacity<(T, f64)>(want)
-    let pq: std.BinaryHeap<std.Reverse<KnnQueueItem>> = std.BinaryHeap.new<std.Reverse<KnnQueueItem>>()
-    let root_d2 = tree.parents[tree.root].env.distance_2(query)
-    pq.push(std.Reverse.new<KnnQueueItem>(KnnQueueItem { dist_2: root_d2, is_leaf: false, id: tree.root }))
+    let heap: Vec<KnnHeapEntry> = Vec.with_capacity<KnnHeapEntry>(64)
+    let no_empty = !tree.has_empty_leaf
+    let qx = query.x
+    let qy = query.y
+    let root_d2 = if no_empty {
+        aabb_distance_2_fast(tree.parents[tree.root].env, qx, qy)
+    } else {
+        tree.parents[tree.root].env.distance_2(query)
+    }
+    heap.push(KnnHeapEntry { dist_2: root_d2, tagged_id: tree.root << 1u64 })
 
+    let use_cutoff = want <= 32
+    let topk: [f64; 32] = [0.0; 32]
+    let topk_len: u64 = 0
+    let cutoff = std.f64.INFINITY
     let nodes_visited: u64 = 0
-    while pq.pop() is .Some(rev) {
-        let cur = std.Reverse.into_inner<KnnQueueItem>(move rev)
-        if cur.is_leaf {
-            if tree.leaves[cur.id] is .Some(v) {
+
+    while !heap.is_empty() {
+        let cur = knn_heap_pop(mut heap)
+        let is_leaf = (cur.tagged_id & 1u64) != 0
+        let cid = cur.tagged_id >> 1u64
+        if is_leaf {
+            if tree.leaves[cid] is .Some(v) {
                 out.push((v.clone(), cur.dist_2))
                 if out.len() >= want { break }
             }
         } else {
+            if f64_ord_lt(cutoff, cur.dist_2) { continue }
             nodes_visited += 1
-            let cn = tree.parents[cur.id].children.len()
-            for i in 0..cn {
-                let child = tree.parents[cur.id].children[i]
-                let d2 = if child.is_leaf {
-                    match tree.leaves[child.id] {
-                        .Some(v) => PointDistance.distance_2(v, query),
-                        .None => std.f64.INFINITY,
-                    }
+            let node = tree.parents[cid]
+            let c_start = node.child_start
+            let c_end = c_start + node.child_len
+            for idx in c_start..c_end {
+                let child = tree.child_pool[idx]
+                let env_d2 = if no_empty {
+                    aabb_distance_2_fast(child.env, qx, qy)
                 } else {
                     child.env.distance_2(query)
                 }
-                pq.push(std.Reverse.new<KnnQueueItem>(KnnQueueItem { dist_2: d2, is_leaf: child.is_leaf, id: child.id }))
+                if !f64_ord_le(env_d2, cutoff) { continue }
+                if child.is_leaf {
+                    if tree.leaves[child.id] is .Some(v) {
+                        let d2 = PointDistance.distance_2(v, query)
+                        if f64_ord_le(d2, cutoff) {
+                            knn_heap_push(mut heap, KnnHeapEntry { dist_2: d2, tagged_id: (child.id << 1u64) | 1u64 })
+                            if use_cutoff {
+                                cutoff = topk_push_small(mut topk, mut topk_len, want, d2)
+                            }
+                        }
+                    }
+                } else {
+                    knn_heap_push(mut heap, KnnHeapEntry { dist_2: env_d2, tagged_id: child.id << 1u64 })
+                }
             }
         }
     }
@@ -1192,10 +1987,64 @@ pub fn RTree.nearest_neighbors_k<T: PointDistance + std.Clone>(
     query: Coord,
     k: u64,
 ) -> Vec<T> {
-    let (pairs, _) = tree.nearest_neighbors_k_stats(query, k)
-    let out: Vec<T> = Vec.with_capacity<T>(pairs.len())
-    for (item, _) in move pairs {
-        out.push(item)
+    if k == 0 || tree.count == 0 {
+        return []
+    }
+    let want = std.num.min<u64>(k, tree.count)
+    let out: Vec<T> = Vec.with_capacity<T>(want)
+    let heap: Vec<KnnHeapEntry> = Vec.with_capacity<KnnHeapEntry>(64)
+    let no_empty = !tree.has_empty_leaf
+    let qx = query.x
+    let qy = query.y
+    let root_d2 = if no_empty {
+        aabb_distance_2_fast(tree.parents[tree.root].env, qx, qy)
+    } else {
+        tree.parents[tree.root].env.distance_2(query)
+    }
+    heap.push(KnnHeapEntry { dist_2: root_d2, tagged_id: tree.root << 1u64 })
+
+    let use_cutoff = want <= 32
+    let topk: [f64; 32] = [0.0; 32]
+    let topk_len: u64 = 0
+    let cutoff = std.f64.INFINITY
+
+    while !heap.is_empty() {
+        let cur = knn_heap_pop(mut heap)
+        let is_leaf = (cur.tagged_id & 1u64) != 0
+        let cid = cur.tagged_id >> 1u64
+        if is_leaf {
+            if tree.leaves[cid] is .Some(v) {
+                out.push(v.clone())
+                if out.len() >= want { break }
+            }
+        } else {
+            if f64_ord_lt(cutoff, cur.dist_2) { continue }
+            let node = tree.parents[cid]
+            let c_start = node.child_start
+            let c_end = c_start + node.child_len
+            for idx in c_start..c_end {
+                let child = tree.child_pool[idx]
+                let env_d2 = if no_empty {
+                    aabb_distance_2_fast(child.env, qx, qy)
+                } else {
+                    child.env.distance_2(query)
+                }
+                if !f64_ord_le(env_d2, cutoff) { continue }
+                if child.is_leaf {
+                    if tree.leaves[child.id] is .Some(v) {
+                        let d2 = PointDistance.distance_2(v, query)
+                        if f64_ord_le(d2, cutoff) {
+                            knn_heap_push(mut heap, KnnHeapEntry { dist_2: d2, tagged_id: (child.id << 1u64) | 1u64 })
+                            if use_cutoff {
+                                cutoff = topk_push_small(mut topk, mut topk_len, want, d2)
+                            }
+                        }
+                    }
+                } else {
+                    knn_heap_push(mut heap, KnnHeapEntry { dist_2: env_d2, tagged_id: child.id << 1u64 })
+                }
+            }
+        }
     }
     out
 }
@@ -1212,7 +2061,7 @@ pub fn RTree.nearest_neighbors_k<T: PointDistance + std.Clone>(
 pub fn RTree.check_invariants<T: SpatialObject>(tree: RTree<T>) -> bool {
     if tree.count == 0 {
         return tree.height == 0
-            && tree.parents[tree.root].children.is_empty()
+            && tree.parents[tree.root].child_len == 0
             && tree.parents[tree.root].env.is_empty()
     }
     let leaf_total: u64 = 0
@@ -1229,12 +2078,14 @@ priv fn check_node_invariants<T: SpatialObject>(
     is_root: bool,
     mut leaf_total: u64,
 ) -> bool {
-    let n = tree.parents[node_id].children.len()
+    let node = tree.parents[node_id]
+    let n = node.child_len
     if !is_root && n == 0 { return false }
     if n > tree.params.max_size { return false }
     let env_acc = Aabb.empty()
-    for i in 0..n {
-        let child = tree.parents[node_id].children[i]
+    let end = node.child_start + n
+    for idx in node.child_start..end {
+        let child = tree.child_pool[idx]
         env_acc.merge(child.env)
         if expected_level == 0 {
             if !child.is_leaf { return false }
@@ -1255,5 +2106,5 @@ priv fn check_node_invariants<T: SpatialObject>(
             }
         }
     }
-    env_acc == tree.parents[node_id].env
+    env_acc == node.env
 }

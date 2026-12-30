@@ -72,6 +72,7 @@ priv fn two_two_diff(a1: f64, a0: f64, b1: f64, b0: f64) -> [f64; 4] {
 
 /// Exact sum of two non-overlapping expansions `e[0..elen]` and `f[0..flen]` with zero elimination.
 /// Writes the result into `h` and returns its length (at least 1).
+@cold
 priv fn fast_expansion_sum_zeroelim(
     e: [f64],
     elen: u64,
@@ -170,6 +171,7 @@ priv fn estimate(e: [f64], elen: u64) -> f64 {
 }
 
 /// Exact adaptive stage (Stages B, C, D) of Shewchuk's `orient2d`.
+@cold
 priv fn orient2d_adapt(pa: Coord, pb: Coord, pc: Coord, detsum: f64) -> f64 {
     let acx = pa.x - pc.x
     let bcx = pb.x - pc.x
@@ -226,6 +228,7 @@ priv fn orient2d_adapt(pa: Coord, pb: Coord, pc: Coord, detsum: f64) -> f64 {
 /// - positive (`> 0.0`) iff `(pa, pb, pc)` are counter-clockwise (left turn),
 /// - negative (`< 0.0`) iff `(pa, pb, pc)` are clockwise (right turn),
 /// - zero (`0.0`) iff collinear.
+@inline
 pub fn orient2d_value(pa: Coord, pb: Coord, pc: Coord) -> f64 {
     let detleft = (pa.x - pc.x) * (pb.y - pc.y)
     let detright = (pa.y - pc.y) * (pb.x - pc.x)
@@ -256,6 +259,7 @@ pub fn orient2d_value(pa: Coord, pb: Coord, pc: Coord) -> f64 {
 }
 
 /// Exact robust 2D orientation predicate for three coordinates `(a, b, c)`.
+@inline
 pub fn orient2d(a: Coord, b: Coord, c: Coord) -> Orientation {
     let v = orient2d_value(a, b, c)
     if v > 0.0 {
