@@ -1,5 +1,7 @@
 # `geo_rstar`
 
+[![BloodPkg](https://bloodpkg.org/badge/blood-libs/geo-rstar.svg)](https://bloodpkg.org/pkg/blood-libs/geo-rstar/)
+
 <!-- blood-libs:install:start -->
 > **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/geo-rstar@v0.1.0 --name geo_rstar` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
