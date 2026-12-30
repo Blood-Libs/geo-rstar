@@ -1,7 +1,7 @@
 # `geo_rstar`
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/geo-rstar@v0.1.0 --name geo_rstar` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/geo-rstar@v0.2.0 --name geo_rstar` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Pure-Blood (`v0.0.26`) 2D geospatial geometry library, spherical/WGS84 geodesic toolkit, GeoJSON (RFC 7946) + WKT codecs, and R\*-tree spatial index — inspired by [`georust/geo`](https://github.com/georust/geo) and [`georust/rstar`](https://github.com/georust/rstar).
@@ -118,24 +118,25 @@ blood lint
 ```
 
 <!-- blood-libs:benchmarks:start -->
-## Benchmarks (Blood `v0.0.26` vs Rust `1.101`)
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `georust/geo` 0.34.0 + `georust/rstar` 0.14.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`18269501684986241359`), ABBA interleaving, and `5×` liveness gates. Full harness and all 14 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `georust/geo` 0.34.0 + `georust/rstar` 0.14.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`18269501684986241359`), ABBA interleaving, and `5×` liveness gates. Full harness and all 22 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** STR bulk-load a 3,000-point R*-tree, run 400 envelope queries + 150 kNN (`k=8`) queries, 500×40 polygon `contains`, `convex_hull`, Douglas-Peucker `simplify`, signed area, and 600 WGS84 Haversine distances.
 
 | Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
 |---|---:|---:|---|
-| **Native x86_64 speed** (median, 15 ABBA) | 3.015 ms/call | 1.404 ms/call | Rust 2.15× faster |
-| **Native Peak RSS** (`/usr/bin/time -v`) | 2700 KiB | 3236 KiB | -17% |
-| **Native ELF binary** (stripped release) | 192.9 KiB | 344.9 KiB | -44% |
-| **Release build time** (cold) | 3.7s | 10.9s | 2.9× faster Blood build |
-| **WASM32 speed** (Node V8, 0 host imports) | 3.231 ms/call | 2.361 ms/call | Rust 1.37× faster |
-| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 53.4 KiB / **21.8 KiB** | 72.1 KiB / 29.6 KiB | -26% gzip |
-| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 34.8 KiB / **17.1 KiB** | 61.7 KiB / 27.9 KiB | -39% gzip |
-| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0` (1.34s) | — | 0 failed, 0 refused |
+| **Native x86_64 speed** (median, 15 ABBA) | 1.559 ms/call | 1.480 ms/call | Rust 1.05× faster |
+| **`v0.1.0` → `v0.2.0` speedup** | `3.015 ms` → **`1.559 ms`** | — | **1.93× faster** (1.63× in WASM) |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2920 KiB | 3224 KiB | -9% |
+| **Native ELF binary** (stripped release) | 194.3 KiB | 344.9 KiB | -44% |
+| **Release build time** (cold) | 3.1s | 16.8s | 5.4× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 1.982 ms/call | 2.535 ms/call | **Blood 1.28× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 46.7 KiB / **19.2 KiB** | 72.1 KiB / 29.6 KiB | -35% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 33.3 KiB / **16.0 KiB** | 61.7 KiB / 27.9 KiB | -43% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0` (1.27s) | — | 0 failed, 0 refused |
 
-> **Honest note:** Rust leads 2.15× natively and 1.37× in WASM32. Blood ships a 44% smaller native binary, 17% lower RSS, and a tiny `17.1 KiB` gzipped WASM (`wasm-opt -Oz`, 39% smaller than Rust).
+> **Honest note:** In `v0.2.0`, a flat `child_pool` arena, in-place STR quickselect, iterative `[u64; 64]` stack traversals, and a 16-byte `Copy` kNN heap achieved a **1.93× speedup** (`3.015 ms` → `1.559 ms`), pulling to a virtual tie natively (Rust **1.05×**) and flipping WASM32 to **Blood 1.28× faster**, in just **`16.0 KiB`** `Oz` gzipped WASM (−43% vs Rust) with 44% smaller ELF and 9% lower RSS.
 <!-- blood-libs:benchmarks:end -->
 
 ## License & Credits
