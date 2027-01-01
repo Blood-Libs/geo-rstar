@@ -30,3 +30,6 @@
 - `topology.blood` (822 LOC, 24 pub fn, 1 pub types)
 - `types.blood` (967 LOC, 5 pub fn, 13 pub types)
 - `wkt.blood` (493 LOC, 2 pub fn, 1 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
